@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-tests/
+.env
+credentials.json
+token.json
+*.log
+.DS_Store
+
+# local relay setup (see relay.config.example.json)
+relay.config.json
+relay-out/
+.claude/
+relay-kit/*.zip
