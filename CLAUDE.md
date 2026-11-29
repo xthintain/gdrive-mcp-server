@@ -9,8 +9,8 @@ A local MCP (Model Context Protocol) server exposing Google Drive read/write ope
 ## Commands
 
 ```bash
-npm install                # install deps
-npm run build              # tsc → dist/ (production build)
+npm install                # install deps (registry pinned to npmmirror in .npmrc)
+npm run build              # tsc → dist/ (required before npm start/auth/relay, which run dist/)
 npm run typecheck          # tsc --noEmit
 npm test                   # compile with tsconfig.test.json → dist-tests/, run node --test
 npm start                  # run the MCP server on stdio
@@ -19,7 +19,10 @@ npm run auth:status        # print credentials/token status as JSON
 npm run relay              # one patch-relay automation cycle, print summary JSON
 npm run relay:watch        # keep checking Drive every interval (Ctrl-C stops)
 npm run relay:status       # print relay config, loop state and submissions as JSON
+node dist/index.js --help  # usage + env overview (printed to stderr)
 ```
+
+`relay.config.json` is gitignored; `relay.config.example.json` is the template to copy.
 
 Run a single test (test build is separate from `dist/`):
 
@@ -39,6 +42,7 @@ src/drive/service.ts  GoogleDriveService — Drive API v3 wrapper (DriveServiceI
 src/relay/            patch-relay automation (engine, poll loop, git, GitHub, Drive store)
 src/mcp/server.ts     createDriveMcpServer(driveService, relayService?) — 20 tools + 1 resource
 src/mcp/wake.ts       attachRelayWake(transport, relay) — plugin activity wakes an on-demand watch
+relay-kit/sender/     sender-side skill + protocol (SKILL.md, _protocol.md, pack/seed/status scripts)
 ```
 
 - **`src/index.ts`**: Thin entry point. Loads config, dispatches subcommands, otherwise builds `GoogleDriveService` from an authorized client, connects `createDriveMcpServer` to `StdioServerTransport`, and handles SIGINT/SIGTERM shutdown (plus stdin EOF in MCP mode: `StdioServerTransport` never fires `onclose` on EOF, and a ref'd continuous watch left by `gdrive_relay_watch_start` would otherwise keep the orphaned process alive). Transports are injectable at the server level (tests connect an `InMemoryTransport` to the server returned by `createDriveMcpServer`).
@@ -68,12 +72,14 @@ src/mcp/wake.ts       attachRelayWake(transport, relay) — plugin activity wake
   - `engine.ts` — `RelayEngine.runOnce()` scans `<root>/<repo>/inbox` and takes the oldest submissions up to `maxSubmissionsPerRun` whose status is `uploaded` (or a receiver state); missing/`packaged` means the sender is still uploading and is skipped. Per submission: name/path safety (`safeSegment`, manifest names, `assertInside`) → manifest/sha256 (streamed) → base equality (`origin/<branch>` equals manifest `baseCommit` **or** its tree equals `baseTree` — the receiver's `git am` rewrites commit ids, so a sender without GitHub access stops matching by commit id after the first batch; `base_moved` rejects, never auto-rebases; skipped for bundle mode, whose result.json then carries no base fields) → `git am --3way` (bundle: `git bundle verify` in the repo + `git fetch <bundle> +HEAD:refs/relay-import/head`, because a range bundle records only `HEAD`) → `HEAD^{tree}` equality → test command run in a **throwaway local clone** (`git clone --local`, own config/hooks) with the git token and `GIT_CONFIG_*` stripped from its env → push `refs/heads/relay/<stamp>-auto` (never a protected branch, never force; an identical branch already on the remote counts as success) or seed repo creation. `status.json` is re-read before every write and events merged (sender `events` may be missing), never overwritten. Ownership is a lease plus a heartbeat-renewed per-submission lock file (`<workdir>/locks`, token-checked on release): another receiver's `received/verified/tested/repo_created/pushed` younger than `GDRIVE_RELAY_CLAIM_LEASE_SEC` is left alone, and the `received` claim is re-read to confirm `updatedBy`/`updatedAt` are ours (Drive has no compare-and-set, so the loser of a near-simultaneous claim backs off). A `pushed` status is resumed by confirming the remote branch only (no re-apply, no re-test; an ls-remote failure is `remote_unreachable`, not `push_missing`); seed never writes `pushed` because it is not resumable that way and re-running it is idempotent. Before and after the test command the shared clone's remote URL plus the local and global redirecting config keys are snapshotted and compared (`git_config_poisoned` on any new key), and pushes/fetches use the captured URL with `core.hooksPath` pointed at an empty directory, so repository code cannot exfiltrate the token (a deliberate rewrite between the check and the push remains a theoretical TOCTOU). Seed verifies the bundle inside a throwaway repo (git requires a repository even for a complete bundle). Writes `status.json`, `feedback.md`, `result.json`/`reject.json`/`needs-human.json`, `automation.log` (all redacted), then moves the folder to `applied/`/`rejected/` (quick submissions: patch + sidecars moved individually; a failed move is retried on later passes) — `needs_human` stays in `inbox/` and is terminal so it is never retried.
   - `service.ts` — `RelayService` owns the timer (`intervalSec`, default 60) and the `checkNow`/`listSubmissions`/`readFeedback`/`startWatch`/`stopWatch`/`status`/`wake` facade used by both the CLI and the MCP tools. `startWatch({ onDemand: true })` (used by the MCP server) arms without polling: `wake()` — called by `src/mcp/wake.ts` for every `tools/call`/`resources/read`/`prompts/get` the transport receives — resumes it and checks immediately, and the loop suspends itself (timers cleared, no Drive traffic) after `idleSuspendSec` (default 300, 0 = never) without activity. Handshake/`tools/list` traffic does not wake it. The `relay --watch` CLI keeps a free-running timer and ignores `wake()`. Only an on-demand timer is `unref`'d (the stdio transport keeps the process alive); the free-running timer must stay referenced or `relay --watch` exits before its first poll — `tests/service.test.ts` checks that in a child process, where an in-process test cannot see it.
 
+- **`relay-kit/sender/`**: the half of patch-relay that runs on a machine with Drive access but no GitHub access. `SKILL.md` tells the sending agent how to pack commits (quick / series / seed), upload to `inbox/` and report status; `_protocol.md` is the authoritative protocol (folder layout, naming, manifest, status lifecycle) that both the sender and `engine.ts` implement — any change to that contract must update both. `scripts/` holds the pack/seed/status helpers, not part of the TS build.
+
 ## Critical conventions
 
 - **Never write to stdout.** Stdout is the JSON-RPC channel; every log/diagnostic in this codebase goes to `console.error` (stderr). Breaking this corrupts the MCP session.
 - **ESM + NodeNext**: `package.json` has `"type": "module"` and relative imports must carry `.js` extensions (e.g. `./auth/oauth.js`) even from `.ts` files.
 - **Tool contract is asserted by tests**: `tests/server.test.ts` compares the exact sorted list of 20 tool names and exercises the resource template. Adding/renaming/removing a tool requires updating that assertion. New Drive tools need a matching method on `DriveServiceInterface` and `MockDriveService`; relay tools go through `RelayServiceInterface` and `MockRelayService`.
-- **Relay tests use fakes, not the network**: `tests/relay.test.ts` drives `RelayEngine` with `FakeStore` (in-memory Drive) and a `FakeRunner` that emulates `git` output, so quick/series/seed flows, `base_moved`, sha256 mismatch, terminal skipping, `needs_human` and token redaction are covered without cloning anything. `tests/service.test.ts` covers the wake/suspend lifecycle with a counting engine (short `idleSuspendSec` values instead of fake timers) and `tests/wake.test.ts` covers the transport hook against a plain `{ onmessage }` object.
+- **Relay tests use fakes, not the network**: `tests/relay.test.ts` drives `RelayEngine` with `FakeStore` (in-memory Drive) and a `FakeRunner` that emulates `git` output, so quick/series/seed flows, `base_moved`, sha256 mismatch, terminal skipping, `needs_human` and token redaction are covered without cloning anything. `tests/service.test.ts` covers the wake/suspend lifecycle with a counting engine (short `idleSuspendSec` values instead of fake timers) and `tests/wake.test.ts` covers the transport hook against a plain `{ onmessage }` object. `tests/authStatus.test.ts` covers the refresh-token expiry estimate against temp credential/token files, including the no-timestamp (`refreshTokenExpiryKnown: false`) case.
 - **Two build outputs**: `dist/` (production, `tsconfig.json`) and `dist-tests/` (includes tests, `tsconfig.test.json`). `npm test` recompiles; don't run `node --test` against stale JS.
 - **Secrets**: `credentials.json`, `token.json`, and `.env` are gitignored. OAuth client must be a **Desktop app** type; credentials JSON may use either the `installed` or `web` key.
 
@@ -96,6 +102,8 @@ src/mcp/wake.ts       attachRelayWake(transport, relay) — plugin activity wake
 | `GDRIVE_RELAY_ALLOW_REPO_CREATE` | `0` | Seed mode may create GitHub repos |
 | `GDRIVE_RELAY_GIT_TOKEN` | unset | GitHub token (also `GITHUB_TOKEN`/`GH_TOKEN`); env only, redacted from all Drive output |
 | `GDRIVE_RELAY_TEST_TIMEOUT_SEC` / `GDRIVE_RELAY_MAX_LOG_BYTES` | `900` / `1048576` | Per-repo default overridable in `relay.config.json` |
+| `GDRIVE_RELAY_MAX_PER_RUN` | `3` | Submissions processed per repo per cycle (`maxSubmissionsPerRun` in the JSON) |
+| `GDRIVE_RELAY_GIT_NAME` / `GDRIVE_RELAY_GIT_EMAIL` | `gdrive-relay` / `gdrive-relay@localhost` | Commit identity for relay-applied commits |
 | `GDRIVE_RELAY_MAX_FILE_BYTES` | `2147483648` (2 GB) | Per-file download cap; larger submissions are rejected (`file_too_large`) before download |
 | `GDRIVE_RELAY_CLAIM_LEASE_SEC` | `900` | How long one receiver owns a submission; another receiver takes over only after the lease expires (plus a per-submission local lock file) |
 | `GDRIVE_RELAY_IDLE_SUSPEND_SEC` | `300` | Plugin wake-up mode: suspend the in-process poller after this long without an MCP request; `0` keeps it polling. Does not affect `relay --watch` |
