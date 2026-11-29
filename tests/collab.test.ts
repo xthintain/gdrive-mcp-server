@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, it } from "node:test";
+import { loadCollabConfig } from "../src/collab/config.js";
 import type { CollabConfig } from "../src/collab/config.js";
 import type { CollabStore } from "../src/collab/store.js";
 import { CollabWatcher } from "../src/collab/watcher.js";
@@ -100,6 +101,8 @@ function makeConfig(dir: string, overrides: Partial<CollabConfig> = {}): CollabC
     intervalSec: 120,
     notifyCooldownSec: 0,
     selfAgents: [],
+    agentFilePath: path.join(dir, "agent.json"),
+    selfWritePath: path.join(dir, "self-writes.json"),
     cursorPath: path.join(dir, "cursor.json"),
     ...overrides,
   };
@@ -253,6 +256,54 @@ describe("CollabWatcher", () => {
     const next = await watcher.tickOnce();
     assert.equal(next.length, 1);
     assert.equal(next[0].version, 3);
+  });
+
+  it("records the last changer per project in the cursor file", async () => {
+    const watcher = new CollabWatcher(store, makeConfig(dir), () => {});
+    await watcher.tickOnce();
+
+    store.json.set("state-1", { protocol: 1, version: 2, updatedBy: "Ace" });
+    store.changesQueue.push({
+      changes: [{ fileId: "state-1", removed: false }],
+      newStartPageToken: "token-1",
+    });
+    await watcher.tickOnce();
+
+    const cursor = JSON.parse(fs.readFileSync(path.join(dir, "cursor.json"), "utf8"));
+    assert.equal(cursor.updatedBy.demo, "Ace");
+  });
+
+  it("suppresses a self write noted by another local process", async () => {
+    const config = makeConfig(dir);
+    const server = new CollabWatcher(store, config, () => {});
+    await server.tickOnce();
+    server.noteSelfWrite("Nova");
+
+    // The scheduled `collab-check` is a fresh process: it must still know the
+    // push was ours, or it would wake the agent that made it.
+    store.json.set("state-1", { protocol: 1, version: 2, updatedBy: "Nova" });
+    store.changesQueue.push({
+      changes: [{ fileId: "state-1", removed: false }],
+      newStartPageToken: "token-1",
+    });
+    const fresh = new CollabWatcher(store, config, () => {});
+    const events = await fresh.tickOnce();
+
+    assert.deepEqual(events, []);
+    assert.equal(fresh.pendingChanges().length, 0);
+  });
+
+  it("reads this machine's agent names from the agent file", () => {
+    const agentFile = path.join(dir, "agent.json");
+    fs.writeFileSync(agentFile, JSON.stringify({ agent: "Nova", agents: ["Nova-2"] }));
+    const config = loadCollabConfig({
+      GDRIVE_COLLAB_AGENT_FILE: agentFile,
+      GDRIVE_COLLAB_SELF_AGENTS: "Other,Nova",
+      GDRIVE_COLLAB_CURSOR: path.join(dir, "cursor.json"),
+    } as NodeJS.ProcessEnv);
+
+    assert.deepEqual(config.selfAgents, ["Other", "Nova", "Nova-2"]);
+    assert.equal(config.selfWritePath, path.join(dir, "self-writes.json"));
   });
 
   it("carries phase, round and the eval summary into the event", async () => {

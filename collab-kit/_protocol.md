@@ -347,7 +347,7 @@ Release：重读，仅当 token 匹配才删除条目，写回。
 3. **增量源**：持久化 Drive `changes.getStartPageToken` / `changes.list` 的 page token（`GDRIVE_COLLAB_CURSOR`，默认 `~/.cache/gdrive-collab/cursor.json`）。每个 tick 只调一次 `changes.list`，从返回结果里筛出属于被监视项目的 `state.json`（以及 `index.json`）的变更；不相关的变更直接丢弃。
 4. **版本判定**：只有 `state.json` 真的变了才读取它，比较 `version`；`version` 增大才产生事件。协议要求**最后写 `state.json`**，所以看到新版本时对应推送已经落盘。
 5. **回退**：`changes.list` 不可用时，退化为每个被监视项目一次 `files.get(fields=modifiedTime)`，仍然不扫文件树。
-6. **修改方不被唤醒**：本进程通过 `gdrive_create_file` / `gdrive_update_file_content` 写 `state.json` 时，MCP 层读取其中的 `updatedBy` 并记入 15 分钟窗口；watcher 看到同一 `updatedBy` 的版本跳变只推进游标、不发通知。`GDRIVE_COLLAB_SELF_AGENTS` 里的名字同样视为本机写入。因此**每次写 state 必须带真实的 `updatedBy`**，否则修改方可能被自己的推送唤醒。
+6. **修改方不被唤醒**：`state.json` 的 `updatedBy` 就是「上次更改者」。watcher 把以下三类视为本机写入，只推进游标、不发通知：`GDRIVE_COLLAB_SELF_AGENTS` 列出的名字；本机身份文件 `GDRIVE_COLLAB_AGENT_FILE`（默认 `~/.cache/gdrive-collab/agent.json`，`{"agent":…}` / `{"agents":[…]}`）里的名字；MCP 层在写 `state.json` 时记入 `GDRIVE_COLLAB_SELF_WRITES`（默认 `~/.cache/gdrive-collab/self-writes.json`，15 分钟窗口，跨进程共享，所以定时 `collab-check` 的新进程也认得）的 `updatedBy`。因此**每次写 state 必须带真实的 `updatedBy`**，否则修改方可能被自己的推送唤醒；`cursor.json` 的 `updatedBy` 映射记录每个项目最后看到的名字，便于排查。
 7. **节流**：同一项目在 `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC`（默认 30s）内只通知一次，事件本身仍全部保留。
 8. **通知**：MCP 层发 logging notification（`logger:"collab"`, `data.type:"collab-changes"`）并触发 `gdrive://collab/events` 资源更新；agent 也可以调 `gdrive_collab_pending_changes`（`sinceSeq` 游标，`waitSec` 最长 60s 长轮询）主动取事件。通知能否真正唤醒模型取决于客户端对 MCP 通知的支持。
 9. **运行方式**：随 MCP server 启动（`GDRIVE_COLLAB_AUTOSTART`），每 `GDRIVE_COLLAB_INTERVAL_SEC`（默认 120s）扫描一次，不因空闲挂起；`gdrive_collab_watch_stop` 可显式停止。

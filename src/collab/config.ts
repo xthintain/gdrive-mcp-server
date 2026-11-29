@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -13,9 +14,22 @@ export interface CollabConfig {
   /**
    * `state.json` writers that count as this machine (`updatedBy`). Changes made
    * by these agents are recorded but never notified, so the local agent is not
-   * woken by its own pushes.
+   * woken by its own pushes. Values come from `GDRIVE_COLLAB_SELF_AGENTS` and
+   * from {@link agentFilePath}.
    */
   selfAgents: string[];
+  /**
+   * Local identity file (`{"agent":"Claude"}` or `{"agents":["…"]}`). It names
+   * this machine's agents in one place, so every process — the MCP server, a
+   * one-shot `collab-check`, an ad-hoc publisher — agrees on what "self" means.
+   */
+  agentFilePath: string;
+  /**
+   * Records the `updatedBy` names this machine wrote recently, with timestamps.
+   * Shared by every local process, so the scheduled `collab-check` still knows
+   * a push the MCP server made minutes ago was ours.
+   */
+  selfWritePath: string;
   /** Where the Drive changes page token and last-seen versions are kept. */
   cursorPath: string;
 }
@@ -48,11 +62,46 @@ function defaultWorkdir(): string {
   return path.join(os.homedir(), ".cache", "gdrive-collab");
 }
 
+/** Names in the local identity file; a missing or malformed file means "none". */
+function readAgentNames(filePath: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const names: string[] = [];
+    const push = (value: unknown): void => {
+      if (typeof value === "string" && value.trim()) names.push(value.trim());
+    };
+    if (Array.isArray(parsed)) parsed.forEach(push);
+    else if (typeof parsed === "string") push(parsed);
+    else if (parsed && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      push(record.agent);
+      if (Array.isArray(record.agents)) record.agents.forEach(push);
+    }
+    return names;
+  } catch {
+    return [];
+  }
+}
+
 export function loadCollabConfig(env: NodeJS.ProcessEnv = process.env): CollabConfig {
-  const selfAgents = (env.GDRIVE_COLLAB_SELF_AGENTS ?? "")
-    .split(",")
-    .map((name) => name.trim())
-    .filter(Boolean);
+  const cursorPath = expandHome(
+    env.GDRIVE_COLLAB_CURSOR ?? path.join(defaultWorkdir(), "cursor.json")
+  );
+  const workdir = path.dirname(cursorPath);
+  const agentFilePath = env.GDRIVE_COLLAB_AGENT_FILE
+    ? expandHome(env.GDRIVE_COLLAB_AGENT_FILE)
+    : path.join(workdir, "agent.json");
+  const selfWritePath = env.GDRIVE_COLLAB_SELF_WRITES
+    ? expandHome(env.GDRIVE_COLLAB_SELF_WRITES)
+    : path.join(workdir, "self-writes.json");
+
+  const selfAgents = [
+    ...(env.GDRIVE_COLLAB_SELF_AGENTS ?? "")
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean),
+    ...readAgentNames(agentFilePath),
+  ].filter((name, index, all) => all.indexOf(name) === index);
 
   return {
     enabled: parseBool(env.GDRIVE_COLLAB_ENABLED, true),
@@ -61,9 +110,9 @@ export function loadCollabConfig(env: NodeJS.ProcessEnv = process.env): CollabCo
     intervalSec: parseNonNegative(env.GDRIVE_COLLAB_INTERVAL_SEC, 120) || 120,
     notifyCooldownSec: parseNonNegative(env.GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC, 30),
     selfAgents,
-    cursorPath: expandHome(
-      env.GDRIVE_COLLAB_CURSOR ?? path.join(defaultWorkdir(), "cursor.json")
-    ),
+    agentFilePath,
+    selfWritePath,
+    cursorPath,
   };
 }
 
@@ -75,6 +124,8 @@ export function describeCollabConfig(config: CollabConfig): Record<string, unkno
     intervalSec: config.intervalSec,
     notifyCooldownSec: config.notifyCooldownSec,
     selfAgents: config.selfAgents,
+    agentFilePath: config.agentFilePath,
+    selfWritePath: config.selfWritePath,
     cursorPath: config.cursorPath,
   };
 }

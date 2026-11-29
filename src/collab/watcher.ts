@@ -40,6 +40,8 @@ export interface CollabServiceInterface {
 interface PersistedCursor {
   pageToken?: string;
   versions: Record<string, number>;
+  /** Last `updatedBy` seen per project, kept for status/debugging. */
+  updatedBy?: Record<string, string>;
 }
 
 interface ProjectCache {
@@ -103,7 +105,7 @@ export class CollabWatcher implements CollabServiceInterface {
   private index?: CollabIndex;
 
   private readonly projects = new Map<string, ProjectCache>();
-  private cursor: PersistedCursor = { versions: {} };
+  private cursor: PersistedCursor = { versions: {}, updatedBy: {} };
   private cursorLoaded = false;
 
   private events: CollabChangeEvent[] = [];
@@ -227,6 +229,7 @@ export class CollabWatcher implements CollabServiceInterface {
       if (now - at > SELF_WRITE_TTL_MS) this.selfWriteNames.delete(key);
     }
     this.selfWriteNames.set(name, now);
+    this.persistSelfWrites();
   }
 
   status(): CollabWatchStatus {
@@ -253,6 +256,10 @@ export class CollabWatcher implements CollabServiceInterface {
   async tickOnce(): Promise<CollabChangeEvent[]> {
     if (!this.config.enabled) return [];
     this.loadCursorOnce();
+    // Another local process may have published in the last few minutes — the
+    // scheduled `collab-check` runs in a fresh process, so in-memory-only
+    // bookkeeping would make it treat that push as someone else's.
+    this.loadSelfWrites();
 
     await this.ensureRoot();
     const index = await this.ensureIndex(false);
@@ -408,9 +415,14 @@ export class CollabWatcher implements CollabServiceInterface {
     cache.phase = state.phase;
     cache.round = typeof state.round === "number" ? state.round : undefined;
     this.cursor.versions[slug] = version;
+    const updatedBy = state.updatedBy?.trim();
+    if (updatedBy) {
+      this.cursor.updatedBy = this.cursor.updatedBy ?? {};
+      this.cursor.updatedBy[slug] = updatedBy;
+    }
 
-    if (state.updatedBy && this.isOwnWrite(state.updatedBy)) {
-      this.log(`[collab] ${slug} v${version} is our own write (${state.updatedBy}); not notifying`);
+    if (updatedBy && this.isOwnWrite(updatedBy)) {
+      this.log(`[collab] ${slug} v${version} is our own write (${updatedBy}); not notifying`);
       return undefined;
     }
 
@@ -451,6 +463,10 @@ export class CollabWatcher implements CollabServiceInterface {
       cache.phase = state.phase;
       cache.round = typeof state.round === "number" ? state.round : undefined;
       this.cursor.versions[slug] = version;
+      if (state.updatedBy?.trim()) {
+        this.cursor.updatedBy = this.cursor.updatedBy ?? {};
+        this.cursor.updatedBy[slug] = state.updatedBy.trim();
+      }
     } catch {
       /* a project without a readable state.json simply starts at 0 */
     }
@@ -550,7 +566,10 @@ export class CollabWatcher implements CollabServiceInterface {
     return true;
   }
 
-  /** True when `updatedBy` means "this process" (config list or a recent local write). */
+  /**
+   * True when `updatedBy` means "this machine": listed in config/agent file, or
+   * recorded as a recent local write by any local process.
+   */
   private isOwnWrite(updatedBy: string): boolean {
     if (this.config.selfAgents.includes(updatedBy)) return true;
     const at = this.selfWriteNames.get(updatedBy);
@@ -645,10 +664,15 @@ export class CollabWatcher implements CollabServiceInterface {
     try {
       if (fs.existsSync(this.config.cursorPath)) {
         const parsed = JSON.parse(fs.readFileSync(this.config.cursorPath, "utf8")) as PersistedCursor;
-        this.cursor = {
-          pageToken: typeof parsed.pageToken === "string" ? parsed.pageToken : undefined,
-          versions: parsed.versions && typeof parsed.versions === "object" ? parsed.versions : {},
-        };
+        const versions =
+          parsed.versions && typeof parsed.versions === "object" ? parsed.versions : {};
+        const updatedBy: Record<string, string> = {};
+        if (parsed.updatedBy && typeof parsed.updatedBy === "object") {
+          for (const [slug, name] of Object.entries(parsed.updatedBy)) {
+            if (typeof name === "string") updatedBy[slug] = name;
+          }
+        }
+        this.cursor = { pageToken: typeof parsed.pageToken === "string" ? parsed.pageToken : undefined, versions, updatedBy };
       }
     } catch (err) {
       this.log(
@@ -669,6 +693,57 @@ export class CollabWatcher implements CollabServiceInterface {
     } catch (err) {
       this.log(
         `[collab] could not persist cursor ${this.config.cursorPath}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+  }
+
+  // -- self writes ----------------------------------------------------------
+  //
+  // The scheduled `collab-check` is a fresh process every few minutes, so an
+  // in-memory record of "we wrote this" would be gone by the time the very
+  // check that might wake us runs. The ledger on disk is what keeps the
+  // modifying agent from being woken by its own push.
+
+  private loadSelfWrites(): void {
+    const now = Date.now();
+    try {
+      if (fs.existsSync(this.config.selfWritePath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.config.selfWritePath, "utf8")
+        ) as { writes?: Record<string, unknown> };
+        const writes = parsed.writes && typeof parsed.writes === "object" ? parsed.writes : {};
+        for (const [name, at] of Object.entries(writes)) {
+          if (typeof at !== "number" || now - at > SELF_WRITE_TTL_MS) continue;
+          const existing = this.selfWriteNames.get(name) ?? 0;
+          if (at >= existing) this.selfWriteNames.set(name, at);
+        }
+      }
+    } catch (err) {
+      this.log(
+        `[collab] could not read self-write ledger ${this.config.selfWritePath}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    for (const [name, at] of this.selfWriteNames) {
+      if (now - at > SELF_WRITE_TTL_MS) this.selfWriteNames.delete(name);
+    }
+  }
+
+  private persistSelfWrites(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.config.selfWritePath), { recursive: true, mode: 0o700 });
+      const writes = Object.fromEntries(this.selfWriteNames);
+      fs.writeFileSync(
+        this.config.selfWritePath,
+        `${JSON.stringify({ writes }, null, 2)}\n`,
+        { encoding: "utf8", mode: 0o600 }
+      );
+    } catch (err) {
+      this.log(
+        `[collab] could not persist self-write ledger ${this.config.selfWritePath}: ${
           err instanceof Error ? err.message : String(err)
         }`
       );

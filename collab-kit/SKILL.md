@@ -99,7 +99,7 @@ description: 通过 Google Drive 与另一个 agent 增量协作并递归优化�
 6. **校验**：对每个写入文件 `gdrive_get_file_metadata` 比 `size`；文本可回读算 sha256。不符就走 §8。
 7. 更新本地 `sync.json`；追加 `logs/<stamp>-<agent>-push.json`。
 
-**服务端会在你通过 `gdrive_create_file` / `gdrive_update_file_content` 写 `state.json` 时记住 `updatedBy`，因此本机 watcher 不会因你自己的推送唤醒你**（另一条保险是 `GDRIVE_COLLAB_SELF_AGENTS`）。前提是状态写入真的带上了你的 `updatedBy`。
+**`state.json` 的 `updatedBy` 就是「上次更改者」，本机 watcher 靠它识别自己**：本机 agent 名写在 `~/.cache/gdrive-collab/agent.json`（`{"agent":"Claude"}`），也接受 `GDRIVE_COLLAB_SELF_AGENTS`；通过 MCP 工具写 `state.json` 时服务端还会把 `updatedBy` 记进跨进程的 `self-writes.json`（15 分钟窗口）。因此无论写操作来自 MCP 进程、`collab-check` 还是外部发布脚本，只要带上真实的 `updatedBy`，本机就不会被自己的推送唤醒。
 
 ## 5. 测试与优化总结（每轮必做）
 
@@ -207,7 +207,7 @@ manifest 预检失败的路径同样处理：保留本地内容，报告“基�
 
 - 插件**常驻定时扫描**（`GDRIVE_COLLAB_INTERVAL_SEC`，默认 120s）。每个 tick 只调一次 Drive `changes.list`（持久化 page token），再按已知的 `state.json` fileId 过滤；不扫目录树、不轮询文件。changes 接口不可用时退化为每项目一次 `modifiedTime` 查询。
 - 只在 `state.json.version` 增大时产生事件；事件带 `version`、`updatedBy`、`phase`、`round`、`lastEval.summary`。
-- **修改方不被唤醒**：服务端在本进程通过工具写 `state.json` 时记住其中的 `updatedBy`（15 分钟窗口），检测到同一名字的版本跳变只推进游标、不发通知；`GDRIVE_COLLAB_SELF_AGENTS` 可额外列出本机所有 agent 名。
+- **修改方不被唤醒**：`state.json` 的 `updatedBy`（上次更改者）命中本机身份时，版本跳变只推进游标、不发通知。本机身份来自 `agent.json`（`~/.cache/gdrive-collab/agent.json`）和 `GDRIVE_COLLAB_SELF_AGENTS`；本机进程经工具写入的名字另记进 `self-writes.json`（15 分钟窗口），定时 `collab-check` 的新进程也读得到。
 - 通知形式：MCP logging（`logger:"collab"`）+ `gdrive://collab/events` 资源更新；能否真正唤醒模型取决于客户端。拿不到通知时用 `gdrive_collab_pending_changes`（`waitSec` 长轮询）。
 - 同一项目在 `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC`（默认 30s）内只通知一次，事件本身全部保留。
 

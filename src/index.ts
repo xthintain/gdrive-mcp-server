@@ -38,6 +38,8 @@ Drive collab (agent-collab/):
   GDRIVE_COLLAB_INTERVAL_SEC  Scan interval (default: 120)
   GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC  Per-project notification cooldown (default: 30)
   GDRIVE_COLLAB_SELF_AGENTS Comma-separated updatedBy names that mean "this machine"
+  GDRIVE_COLLAB_AGENT_FILE  Local identity file ({"agent":"Claude"} / {"agents":[...]})
+  GDRIVE_COLLAB_SELF_WRITES Cross-process record of recent local writes
   GDRIVE_COLLAB_CURSOR      Persisted changes cursor path
 `);
 }

@@ -154,7 +154,7 @@ npm test
 
 - 常驻定时扫描（默认 120s），每 tick 一次 Drive `changes.list`，用持久化 page token 过滤出被监视项目的 `state.json`；
 - `state.json.version` 增大才产生事件，事件带 `phase` / `round` / `lastEval.summary`；
-- **修改方不被唤醒**：本进程通过 `gdrive_create_file` / `gdrive_update_file_content` 写 `state.json` 时记住其中的 `updatedBy`（15 分钟窗口），同一名字的版本跳变只推进游标；`GDRIVE_COLLAB_SELF_AGENTS` 可额外列出本机 agent 名；
+- **修改方不被唤醒**：`state.json` 的 `updatedBy` 就是「上次更改者」。本机 agent 名写在 `~/.cache/gdrive-collab/agent.json`（`{"agent":"Claude"}` 或 `{"agents":[…]}`），也接受 `GDRIVE_COLLAB_SELF_AGENTS`；本机任一进程写入的 `updatedBy` 还会带时间戳记进 `~/.cache/gdrive-collab/self-writes.json`（15 分钟窗口，跨进程共享）。命中这些来源的版本跳变只推进游标、不发通知，因此定时 `collab-check` 的新进程也不会把本机刚推送的版本当成外来变更；最后一次更改者同时写进 `cursor.json` 的 `updatedBy`；
 - 通知形式为 MCP logging + `gdrive://collab/events` 资源更新 + `notifications/claude/channel`（仅当客户端用 `--channels` 选择了本 server 时才会变成一次模型回合）；拿不到时用 `gdrive_collab_pending_changes`（`sinceSeq` / `waitSec`）；
 - 同一项目在 `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC`（默认 30s）内只通知一次。
 
@@ -166,7 +166,7 @@ MCP 服务端无法主动唤醒 Claude Desktop 的模型回合（日志通知只
 node dist/index.js collab-check
 ```
 
-它只做一次增量扫描并输出 `{ events, status }`；`events` 为空就结束，非空时再按 `collab-kit/SKILL.md` 进入 pull → 复核 → 优化 → push 的循环。游标持久化，所以即使上次扫描后进程已退出，期间落盘的版本也会被下一次 `collab-check` 报出来。
+它只做一次增量扫描并输出 `{ events, status }`；`events` 为空就结束，非空时再按 `collab-kit/SKILL.md` 进入 pull → 复核 → 优化 → push 的循环。游标持久化，所以即使上次扫描后进程已退出，期间落盘的版本也会被下一次 `collab-check` 报出来；本机自己推送的版本按上面「修改方不被唤醒」的规则跳过。
 
 ### 环境变量
 
@@ -176,8 +176,10 @@ node dist/index.js collab-check
 | `GDRIVE_COLLAB_ROOT` | `agent-collab` | Drive 根文件夹名 |
 | `GDRIVE_COLLAB_INTERVAL_SEC` | `120` | 扫描间隔 |
 | `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC` | `30` | 同项目通知冷却 |
-| `GDRIVE_COLLAB_SELF_AGENTS` | 空 | 逗号分隔的本机 `updatedBy` 名字 |
-| `GDRIVE_COLLAB_CURSOR` | `~/.cache/gdrive-collab/cursor.json` | page token + 上次版本 |
+| `GDRIVE_COLLAB_SELF_AGENTS` | 空 | 逗号分隔的本机 `updatedBy` 名字（与 agent 文件合并） |
+| `GDRIVE_COLLAB_AGENT_FILE` | `~/.cache/gdrive-collab/agent.json` | 本机 agent 名文件（`agent` / `agents`） |
+| `GDRIVE_COLLAB_SELF_WRITES` | `~/.cache/gdrive-collab/self-writes.json` | 跨进程共享的自写记录（15 分钟窗口） |
+| `GDRIVE_COLLAB_CURSOR` | `~/.cache/gdrive-collab/cursor.json` | page token + 上次版本 + 上次更改者 |
 
 ### 访问权限
 
