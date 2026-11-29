@@ -230,6 +230,11 @@ describe("Google Drive MCP Server", () => {
     await server.close();
   });
 
+  it("advertises the claude/channel capability", () => {
+    const capabilities = client.getServerCapabilities();
+    assert.deepEqual(capabilities?.experimental?.["claude/channel"], {});
+  });
+
   it("registers the 10 Drive and 6 collab tools", async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();

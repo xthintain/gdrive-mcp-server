@@ -160,6 +160,30 @@ describe("CollabWatcher", () => {
     assert.equal(cursor.pageToken, "token-2");
   });
 
+  it("reports a version that moved while no watcher was running", async () => {
+    const config = makeConfig(dir);
+    const first = new CollabWatcher(store, config, () => {});
+    await first.tickOnce();
+
+    // The push lands with no watcher alive, and the next process starts fresh.
+    store.json.set("state-1", {
+      protocol: 1,
+      version: 2,
+      updatedBy: "Ace",
+      updatedAt: "2026-11-29T06:00:00Z",
+    } satisfies CollabStateFile);
+    store.changesQueue.push({
+      changes: [{ fileId: "state-1", removed: false }],
+      newStartPageToken: "token-1",
+    });
+
+    const second = new CollabWatcher(store, config, () => {});
+    const events = await second.tickOnce();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].slug, "demo");
+    assert.equal(events[0].version, 2);
+  });
+
   it("notifies once per project inside the cooldown but keeps every event", async () => {
     const notified: string[] = [];
     const watcher = new CollabWatcher(

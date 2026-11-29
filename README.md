@@ -155,8 +155,18 @@ npm test
 - 常驻定时扫描（默认 120s），每 tick 一次 Drive `changes.list`，用持久化 page token 过滤出被监视项目的 `state.json`；
 - `state.json.version` 增大才产生事件，事件带 `phase` / `round` / `lastEval.summary`；
 - **修改方不被唤醒**：本进程通过 `gdrive_create_file` / `gdrive_update_file_content` 写 `state.json` 时记住其中的 `updatedBy`（15 分钟窗口），同一名字的版本跳变只推进游标；`GDRIVE_COLLAB_SELF_AGENTS` 可额外列出本机 agent 名；
-- 通知形式为 MCP logging + `gdrive://collab/events` 资源更新；拿不到时用 `gdrive_collab_pending_changes`（`sinceSeq` / `waitSec`）；
+- 通知形式为 MCP logging + `gdrive://collab/events` 资源更新 + `notifications/claude/channel`（仅当客户端用 `--channels` 选择了本 server 时才会变成一次模型回合）；拿不到时用 `gdrive_collab_pending_changes`（`sinceSeq` / `waitSec`）；
 - 同一项目在 `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC`（默认 30s）内只通知一次。
+
+### 无人值守唤醒
+
+MCP 服务端无法主动唤醒 Claude Desktop 的模型回合（日志通知只在客户端展示）。需要「有变更就自动开工」时，用一条定时任务（Routines / Scheduled）每 10 分钟执行一次单次检测：
+
+```bash
+node dist/index.js collab-check
+```
+
+它只做一次增量扫描并输出 `{ events, status }`；`events` 为空就结束，非空时再按 `collab-kit/SKILL.md` 进入 pull → 复核 → 优化 → push 的循环。游标持久化，所以即使上次扫描后进程已退出，期间落盘的版本也会被下一次 `collab-check` 报出来。
 
 ### 环境变量
 

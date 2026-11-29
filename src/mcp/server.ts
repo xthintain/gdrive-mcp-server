@@ -44,6 +44,13 @@ export function createDriveMcpServer(
     version: "1.0.0",
   });
 
+  // Advisory capability for clients that turn a server notification into a new
+  // model turn (Claude Code channels). Clients that do not support it ignore
+  // the notification; nothing depends on the capability being understood.
+  server.server.registerCapabilities({
+    experimental: { "claude/channel": {} },
+  });
+
   /**
    * A collaborator writes `state.json` last; remembering its `updatedBy` here
    * lets the watcher ignore the version bump this same process just caused, so
@@ -89,6 +96,24 @@ export function createDriveMcpServer(
         .sendResourceUpdated({ uri: COLLAB_EVENTS_URI })
         .catch(() => {
           /* client did not subscribe to the resource */
+        });
+      // Claude Code's channel notification is the only server-push path that
+      // can start a model turn. A client opts in with `--channels <server>`;
+      // without that opt-in the notification is simply ignored.
+      void server.server
+        .notification({
+          method: "notifications/claude/channel",
+          params: {
+            content: events.map((event) => event.summary).join("\n"),
+            meta: {
+              logger: "collab",
+              count: String(events.length),
+              slugs: events.map((event) => event.slug).join(","),
+            },
+          },
+        })
+        .catch(() => {
+          /* client does not accept channel notifications */
         });
     });
   }

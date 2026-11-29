@@ -535,6 +535,15 @@ export class CollabWatcher implements CollabServiceInterface {
     cache.stateModifiedTime = state.modifiedTime;
 
     if (cache.lastVersion === undefined) {
+      // A fresh process (the MCP server restarting, or a one-shot
+      // `collab-check`) starts with the versions persisted by the previous
+      // process. Seeding from the cursor is what lets it report a push that
+      // landed while nobody was watching; only a first-ever run baselines.
+      const persisted = this.cursor.versions[slug];
+      if (typeof persisted === "number") {
+        cache.lastVersion = persisted;
+        return true;
+      }
       await this.baseline(slug);
       return false;
     }

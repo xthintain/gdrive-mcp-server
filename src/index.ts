@@ -20,6 +20,7 @@ Usage:
   gdrive-mcp-server auth          Run interactive OAuth 2.0 browser authorization
   gdrive-mcp-server auth-status   Inspect credentials & token status
   gdrive-mcp-server collab-status Print collab watcher config as JSON
+  gdrive-mcp-server collab-check  Run one change-detection pass and print events as JSON
   gdrive-mcp-server --help        Show this help message
 
 Environment Variables:
@@ -114,6 +115,34 @@ async function main(): Promise<void> {
 
   if (command === "collab-status") {
     console.log(JSON.stringify(describeCollabConfig(loadCollabConfig()), null, 2));
+    return;
+  }
+
+  // One detection pass against the persisted cursor. Built for clients that
+  // cannot be woken by a server push (Claude Desktop): a scheduled task runs
+  // this, and only a non-empty event list is worth a model turn.
+  if (command === "collab-check") {
+    const collabConfig = loadCollabConfig();
+    if (!collabConfig.enabled) {
+      console.log(JSON.stringify({ events: [], disabled: true }, null, 2));
+      return;
+    }
+    try {
+      const authClient = loadAuthorizedClient(config);
+      const driveService = new GoogleDriveService(authClient, config.maxReadBytes);
+      const watcher = new CollabWatcher(
+        new DriveCollabStore(driveService),
+        collabConfig,
+        (line) => console.error(line)
+      );
+      const events = await watcher.tickOnce();
+      console.log(JSON.stringify({ events, status: watcher.status() }, null, 2));
+    } catch (err) {
+      console.error(
+        `[collab-check] ${err instanceof Error ? err.message : String(err)}`
+      );
+      process.exitCode = 1;
+    }
     return;
   }
 
