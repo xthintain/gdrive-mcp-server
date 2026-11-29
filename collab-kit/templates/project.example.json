@@ -1,0 +1,28 @@
+{
+  "protocol": 2,
+  "name": "example-project",
+  "slug": "example-project",
+  "createdAt": "2026-11-29T05:00:00Z",
+  "createdBy": "Nova",
+  "goal": "把构建 p95 降到 150ms 以内",
+  "testCommand": "npm test",
+  "metric": { "name": "build_p95_ms", "unit": "ms", "direction": "minimize" },
+  "maxRounds": null,
+  "ignore": [
+    ".git",
+    "node_modules",
+    "dist",
+    "dist-tests",
+    ".env",
+    ".env.*",
+    "credentials.json",
+    "token.json",
+    "*.pem",
+    "*.key",
+    "*.p12"
+  ],
+  "maxFileBytes": 52428800,
+  "agents": {
+    "Nova": { "firstSeen": "2026-11-29T05:00:00Z", "lastSeen": "2026-11-29T05:00:00Z" }
+  }
+}

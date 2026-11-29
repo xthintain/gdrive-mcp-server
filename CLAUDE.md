@@ -4,48 +4,45 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-A local MCP (Model Context Protocol) server exposing Google Drive read/write operations to AI agents over stdio. Written in TypeScript (ESM), built on `@modelcontextprotocol/sdk` and `googleapis`, authenticated via an OAuth 2.0 desktop flow. Requires Node.js >= 18.17.
+A local MCP (Model Context Protocol) server exposing Google Drive read/write operations to AI agents over stdio, plus **Drive Collab**: a Drive-backed, incremental collaboration protocol that lets two agents take turns optimizing the same project. Written in TypeScript (ESM), built on `@modelcontextprotocol/sdk` and `googleapis`, authenticated via an OAuth 2.0 desktop flow. Requires Node.js >= 18.17.
 
 ## Commands
 
 ```bash
 npm install                # install deps (registry pinned to npmmirror in .npmrc)
-npm run build              # tsc → dist/ (required before npm start/auth/relay, which run dist/)
+npm run build              # tsc → dist/ (required before npm start/auth, which run dist/)
 npm run typecheck          # tsc --noEmit
 npm test                   # compile with tsconfig.test.json → dist-tests/, run node --test
 npm start                  # run the MCP server on stdio
 npm run auth               # interactive OAuth 2.0 browser authorization (writes token.json)
 npm run auth:status        # print credentials/token status as JSON
-npm run relay              # one patch-relay automation cycle, print summary JSON
-npm run relay:watch        # keep checking Drive every interval (Ctrl-C stops)
-npm run relay:status       # print relay config, loop state and submissions as JSON
+npm run collab:status      # print collab watcher config as JSON
 node dist/index.js --help  # usage + env overview (printed to stderr)
 ```
-
-`relay.config.json` is gitignored; `relay.config.example.json` is the template to copy.
 
 Run a single test (test build is separate from `dist/`):
 
 ```bash
-npx tsc -p tsconfig.test.json && node --test --test-name-pattern "permanently delete" dist-tests/tests/*.test.js
+npx tsc -p tsconfig.test.json && node --test --test-name-pattern "self" dist-tests/tests/*.test.js
 ```
+
+If you delete a test file, remove `dist-tests/` first: `tsc` does not clean stale output, and `node --test dist-tests/tests/*.test.js` would run the deleted tests' old JS.
 
 ## Architecture
 
 The server is layered so that Drive logic is independent of MCP wiring, and MCP wiring is testable against a mock:
 
 ```
-src/index.ts          CLI dispatch: `auth` | `auth-status` | `relay` | default stdio server
+src/index.ts          CLI dispatch: `auth` | `auth-status` | `collab-status` | default stdio server
 src/config.ts         Env/.env loading + path resolution
 src/auth/oauth.ts     OAuth 2.0 desktop flow, token persistence, authorized client
 src/drive/service.ts  GoogleDriveService — Drive API v3 wrapper (DriveServiceInterface)
-src/relay/            patch-relay automation (engine, poll loop, git, GitHub, Drive store)
-src/mcp/server.ts     createDriveMcpServer(driveService, relayService?) — 20 tools + 1 resource
-src/mcp/wake.ts       attachRelayWake(transport, relay) — plugin activity wakes an on-demand watch
-relay-kit/sender/     sender-side skill + protocol (SKILL.md, _protocol.md, pack/seed/status scripts)
+src/collab/           Drive-collab watcher: watch-marked projects + incremental change events
+src/mcp/server.ts     createDriveMcpServer(driveService, collabService?) — 16 tools + 2 resources
+collab-kit/           Drive Collab skill, protocol v2 and JSON templates (uploaded to agent-collab/)
 ```
 
-- **`src/index.ts`**: Thin entry point. Loads config, dispatches subcommands, otherwise builds `GoogleDriveService` from an authorized client, connects `createDriveMcpServer` to `StdioServerTransport`, and handles SIGINT/SIGTERM shutdown (plus stdin EOF in MCP mode: `StdioServerTransport` never fires `onclose` on EOF, and a ref'd continuous watch left by `gdrive_relay_watch_start` would otherwise keep the orphaned process alive). Transports are injectable at the server level (tests connect an `InMemoryTransport` to the server returned by `createDriveMcpServer`).
+- **`src/index.ts`**: Thin entry point. Loads config, dispatches subcommands, otherwise builds `GoogleDriveService` from an authorized client, builds the `CollabWatcher`, connects `createDriveMcpServer` to `StdioServerTransport`, starts the **continuous** collab scan when `GDRIVE_COLLAB_AUTOSTART` is on, and handles SIGINT/SIGTERM shutdown plus stdin EOF (StdioServerTransport never fires `onclose` on EOF). There is no wake hook and no on-demand/idle-suspend mode; the scan timer is referenced. Transports are injectable at the server level (tests connect an `InMemoryTransport` to the server returned by `createDriveMcpServer`).
 
 - **`src/config.ts`**: `loadConfig()` reads `process.env` (which always wins), then a `.env` in CWD (zero-dependency parser), resolving `GDRIVE_CREDENTIALS_PATH` / `GDRIVE_TOKEN_PATH` / `GDRIVE_OAUTH_PORT` / `GDRIVE_MAX_READ_BYTES`. Default file resolution prefers `./credentials.json` and `./token.json` in CWD, falling back to `~/.config/gdrive-mcp/`. `~` is expanded manually.
 
@@ -58,28 +55,27 @@ relay-kit/sender/     sender-side skill + protocol (SKILL.md, _protocol.md, pack
   - `readFileContent()` distinguishes Google Workspace files (export via `DEFAULT_EXPORT_MIME_TYPES`: Docs→Markdown with plain-text fallback, Sheets→CSV, Slides→text, Drawings→SVG) from binary files (media download). Text MIME detection uses `isTextMimeType()`; everything else is base64. Both paths enforce `maxReadBytes` and point the agent at `gdrive_download_file` instead.
   - `downloadToLocal()` streams to disk (creating parent dirs) rather than buffering.
   - `updateFileMetadata()` resolves `moveToFolderId` into `addParents`/`removeParents` by first fetching current parents.
+  - `getChangesStartPageToken()` / `listChanges()` feed the collab watcher: `changes.getStartPageToken` and a single `changes.list` page; both use `includeItemsFromAllDrives`/`supportsAllDrives`.
   - All calls set `supportsAllDrives: true` and (for lists) `includeItemsFromAllDrives: true` to cover shared drives.
+  - Deliberately absent: copy, permanent delete, and permission/sharing methods. The product surface is Drive read/write + collab only.
 
-- **`src/mcp/server.ts`**: `createDriveMcpServer(driveService: DriveServiceInterface, relayService?: RelayServiceInterface)` is a pure factory — no auth or config knowledge. Registers the `gdrive://files/{fileId}` ResourceTemplate and 20 tools with Zod `inputSchema` + MCP `annotations` (readOnly/destructive/idempotent hints). Tool handlers catch errors and return `{ isError: true, content: [...] }` rather than throwing. `gdrive_read_file` returns a native MCP `image` block for png/jpeg/webp/gif; `gdrive_delete_file` refuses unless `confirm: true`; `gdrive_manage_sharing` validates `type`/`role` (grant) or `permissionId` (revoke) before calling the service. The six `gdrive_relay_*` tools are always registered; without a `relayService` they return an explanatory error, so the tool list never varies.
+- **`src/mcp/server.ts`**: `createDriveMcpServer(driveService: DriveServiceInterface, collabService?: CollabServiceInterface)` is a pure factory — no auth or config knowledge. Registers the `gdrive://files/{fileId}` ResourceTemplate, the `gdrive://collab/events` resource and 16 tools (10 Drive + 6 collab) with Zod `inputSchema` + MCP `annotations`. Tool handlers catch errors and return `{ isError: true, content: [...] }` rather than throwing. `gdrive_read_file` returns a native MCP `image` block for png/jpeg/webp/gif. The six `gdrive_collab_*` tools are always registered; without a collab service they return an explanatory error, so the tool list never varies. When `collabService.setNotifier` exists the factory wires it to `sendLoggingMessage` plus `server.server.sendResourceUpdated({ uri: "gdrive://collab/events" })` (both best-effort — clients may not support them). The factory also implements **self-write suppression**: after `gdrive_create_file` / `gdrive_update_file_content` writes a file that `collabService.isTrackedStateFile(fileId)` recognises (or before any project cache exists), it parses the payload's `updatedBy` and calls `collabService.noteSelfWrite(name)`, so the watcher never wakes the agent that just wrote `state.json`.
 
-- **`src/relay/`**: the patch-relay automation, layered like the Drive code so it is testable without network:
-  - `types.ts` — protocol states (`packaged/uploaded/acknowledged/resend_requested`, `received/verified/tested/repo_created/pushed/applied/rejected/needs_human`), `TERMINAL_AUTOMATION_STATES` (`applied`, `rejected`, `needs_human`), manifest/status shapes.
-  - `config.ts` — `loadRelayConfig()` (env wins over `relay.config.json`); git token from `GDRIVE_RELAY_GIT_TOKEN || GITHUB_TOKEN || GH_TOKEN`, **never persisted**; `describeRelayConfig()` is the redacted view used by tools.
-  - `store.ts` — `RelayStore` interface (`ensureFolder/list/find/download/readText/putText/putFile/move`) + `DriveRelayStore`; the same contract is faked in tests.
-  - `command.ts` — `CommandRunner` (`spawn` with timeout → SIGKILL, capped stdout/stderr); `git.ts` wraps `git` and injects the token through `GIT_CONFIG_COUNT` + `http.https://github.com/.extraheader` so it never reaches argv or the remote URL.
-  - `github.ts` — REST client used only for seed mode (`getRepo`, `createRepo`, `whoAmI`).
-  - `redact.ts` — `redactSecrets()` (token patterns) + `capText()`; **every** log/feedback written to Drive passes through both.
-  - `engine.ts` — `RelayEngine.runOnce()` scans `<root>/<repo>/inbox` and takes the oldest submissions up to `maxSubmissionsPerRun` whose status is `uploaded` (or a receiver state); missing/`packaged` means the sender is still uploading and is skipped. Per submission: name/path safety (`safeSegment`, manifest names, `assertInside`) → manifest/sha256 (streamed) → base equality (`origin/<branch>` equals manifest `baseCommit` **or** its tree equals `baseTree` — the receiver's `git am` rewrites commit ids, so a sender without GitHub access stops matching by commit id after the first batch; `base_moved` rejects, never auto-rebases; skipped for bundle mode, whose result.json then carries no base fields) → `git am --3way` (bundle: `git bundle verify` in the repo + `git fetch <bundle> +HEAD:refs/relay-import/head`, because a range bundle records only `HEAD`) → `HEAD^{tree}` equality → test command run in a **throwaway local clone** (`git clone --local`, own config/hooks) with the git token and `GIT_CONFIG_*` stripped from its env → push `refs/heads/relay/<stamp>-auto` (never a protected branch, never force; an identical branch already on the remote counts as success) or seed repo creation. `status.json` is re-read before every write and events merged (sender `events` may be missing), never overwritten. Ownership is a lease plus a heartbeat-renewed per-submission lock file (`<workdir>/locks`, token-checked on release): another receiver's `received/verified/tested/repo_created/pushed` younger than `GDRIVE_RELAY_CLAIM_LEASE_SEC` is left alone, and the `received` claim is re-read to confirm `updatedBy`/`updatedAt` are ours (Drive has no compare-and-set, so the loser of a near-simultaneous claim backs off). A `pushed` status is resumed by confirming the remote branch only (no re-apply, no re-test; an ls-remote failure is `remote_unreachable`, not `push_missing`); seed never writes `pushed` because it is not resumable that way and re-running it is idempotent. Before and after the test command the shared clone's remote URL plus the local and global redirecting config keys are snapshotted and compared (`git_config_poisoned` on any new key), and pushes/fetches use the captured URL with `core.hooksPath` pointed at an empty directory, so repository code cannot exfiltrate the token (a deliberate rewrite between the check and the push remains a theoretical TOCTOU). Seed verifies the bundle inside a throwaway repo (git requires a repository even for a complete bundle). Writes `status.json`, `feedback.md`, `result.json`/`reject.json`/`needs-human.json`, `automation.log` (all redacted), then moves the folder to `applied/`/`rejected/` (quick submissions: patch + sidecars moved individually; a failed move is retried on later passes) — `needs_human` stays in `inbox/` and is terminal so it is never retried.
-  - `service.ts` — `RelayService` owns the timer (`intervalSec`, default 60) and the `checkNow`/`listSubmissions`/`readFeedback`/`startWatch`/`stopWatch`/`status`/`wake` facade used by both the CLI and the MCP tools. `startWatch({ onDemand: true })` (used by the MCP server) arms without polling: `wake()` — called by `src/mcp/wake.ts` for every `tools/call`/`resources/read`/`prompts/get` the transport receives — resumes it and checks immediately, and the loop suspends itself (timers cleared, no Drive traffic) after `idleSuspendSec` (default 300, 0 = never) without activity. Handshake/`tools/list` traffic does not wake it. The `relay --watch` CLI keeps a free-running timer and ignores `wake()`. Only an on-demand timer is `unref`'d (the stdio transport keeps the process alive); the free-running timer must stay referenced or `relay --watch` exits before its first poll — `tests/service.test.ts` checks that in a child process, where an in-process test cannot see it.
+- **`src/collab/`**: the Drive-collab watcher — incremental change detection for projects marked in `agent-collab/projects/index.json` (`watch` array).
+  - `config.ts` — `loadCollabConfig()` over `GDRIVE_COLLAB_*`: master/autostart switches, root name, interval (default 120s), notify cooldown, self-agent names, cursor path. No idle-suspend setting.
+  - `store.ts` — narrow `CollabStore` (find root, list children, metadata, read/write JSON, changes start-token/list) implemented by `DriveCollabStore` over `DriveServiceInterface` and faked in tests.
+  - `types.ts` — `CollabIndex`, `CollabStateFile` (`version`, `updatedBy`, `phase`, `round`, `lastEval`), `CollabChangeEvent` (carries `phase` / `round` / `evalSummary`), watch/status views, `COLLAB_PROTOCOL = 2`.
+  - `watcher.ts` — `CollabWatcher`. `tickOnce()` resolves and caches the root folder, reads `index.json`, caches each watched project's `state.json` fileId (one listing per project, never again), then filters a persisted Drive `changes.list` page token down to those fileIds (fallback: one `modifiedTime` metadata read per project). It reads `state.json` only when its id appears and emits an event only when `version` increased. `updatedBy` values in `GDRIVE_COLLAB_SELF_AGENTS` **or** recently written by this process (`noteSelfWrite`, 15-minute in-memory window) only advance the version (no self-notification); notifications are coalesced per project by `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC`. Events are kept in memory (`pendingChanges`, `waitForChanges` long-poll) and pushed through `setNotifier`. `startWatch()` starts a continuous `intervalSec` timer; `wake()` no longer exists. The cursor (page token + last versions) persists to `GDRIVE_COLLAB_CURSOR` (mode `0600`). Do not add a whole-tree scan here: the contract is one changes call per tick.
+  - `isTrackedStateFile()` returns true for any cached `state.json` id, and also when no project cache exists yet (a just-published project would otherwise never teach the watcher its `updatedBy`). Parsing one JSON body is cheap; the gate is only an optimisation.
 
-- **`relay-kit/sender/`**: the half of patch-relay that runs on a machine with Drive access but no GitHub access. `SKILL.md` tells the sending agent how to pack commits (quick / series / seed), upload to `inbox/` and report status; `_protocol.md` is the authoritative protocol (folder layout, naming, manifest, status lifecycle) that both the sender and `engine.ts` implement — any change to that contract must update both. `scripts/` holds the pack/seed/status helpers, not part of the TS build.
+- **`collab-kit/`**: `SKILL.md` is the operational manual for the recursive-optimization loop (publish → pull → modify → test → eval → push with `state.json` last → handoff → other side verifies and continues → converge by agent judgment). `_protocol.md` is the authoritative protocol v2 (Drive layout, `project.json` goal/testCommand/metric, `state.json` phase/round/lastEval/owner/locks, `evals/<round>-<stamp>-<agent>.json`, manifest, three-way pull/push, lease locks, conflicts, watch/notification, self-write suppression). Templates live in `templates/`. Any change to the on-Drive contract must update both documents (and, if the watcher reads new state fields, `types.ts`/`watcher.ts`).
 
 ## Critical conventions
 
-- **Never write to stdout.** Stdout is the JSON-RPC channel; every log/diagnostic in this codebase goes to `console.error` (stderr). Breaking this corrupts the MCP session.
+- **Never write to stdout.** Stdout is the JSON-RPC channel; every log/diagnostic in this codebase goes to `console.error` (stderr). The only exceptions are CLI subcommands that print their result as JSON (`collab-status`), which never run in server mode. Breaking this corrupts the MCP session.
 - **ESM + NodeNext**: `package.json` has `"type": "module"` and relative imports must carry `.js` extensions (e.g. `./auth/oauth.js`) even from `.ts` files.
-- **Tool contract is asserted by tests**: `tests/server.test.ts` compares the exact sorted list of 20 tool names and exercises the resource template. Adding/renaming/removing a tool requires updating that assertion. New Drive tools need a matching method on `DriveServiceInterface` and `MockDriveService`; relay tools go through `RelayServiceInterface` and `MockRelayService`.
-- **Relay tests use fakes, not the network**: `tests/relay.test.ts` drives `RelayEngine` with `FakeStore` (in-memory Drive) and a `FakeRunner` that emulates `git` output, so quick/series/seed flows, `base_moved`, sha256 mismatch, terminal skipping, `needs_human` and token redaction are covered without cloning anything. `tests/service.test.ts` covers the wake/suspend lifecycle with a counting engine (short `idleSuspendSec` values instead of fake timers) and `tests/wake.test.ts` covers the transport hook against a plain `{ onmessage }` object. `tests/authStatus.test.ts` covers the refresh-token expiry estimate against temp credential/token files, including the no-timestamp (`refreshTokenExpiryKnown: false`) case.
+- **Tool contract is asserted by tests**: `tests/server.test.ts` compares the exact sorted list of 16 tool names and exercises both resources. Adding/renaming/removing a tool requires updating that assertion. New Drive tools need a matching method on `DriveServiceInterface` and `MockDriveService`; collab tools go through `CollabServiceInterface` and `MockCollabService`. The collab resource ID (`gdrive://collab/events`) is also referenced in the server factory's notifier wiring.
+- **Collab tests use fakes, not the network**: `tests/collab.test.ts` drives `CollabWatcher.tickOnce()` with a `FakeStore` (canned index/state/changes feed) and a temp cursor path: baseline on first tick, one event per version bump, cooldown coalescing, self-agent and `noteSelfWrite` suppression, phase/round/eval propagation, metadata fallback, watch marking, and the long-poll waiter. `tests/authStatus.test.ts` covers the refresh-token expiry estimate against temp credential/token files.
 - **Two build outputs**: `dist/` (production, `tsconfig.json`) and `dist-tests/` (includes tests, `tsconfig.test.json`). `npm test` recompiles; don't run `node --test` against stale JS.
 - **Secrets**: `credentials.json`, `token.json`, and `.env` are gitignored. OAuth client must be a **Desktop app** type; credentials JSON may use either the `installed` or `web` key.
 
@@ -93,17 +89,9 @@ relay-kit/sender/     sender-side skill + protocol (SKILL.md, _protocol.md, pack
 | `GDRIVE_MAX_READ_BYTES` | `10485760` (10 MB) | Inline read/export size cap |
 | `GDRIVE_REFRESH_TOKEN_TTL_DAYS` | `7` | Refresh-token lifetime estimate; `0` disables |
 | `GDRIVE_REFRESH_WARNING_DAYS` | `2` | Warn when fewer days than this remain |
-| `GDRIVE_RELAY_CONFIG` | `./relay.config.json`, else the package root (next to `dist/`), else `~/.config/gdrive-mcp/relay.config.json` | Relay repos/policy. The package-root fallback exists because an MCP client may launch the server with any cwd |
-| `GDRIVE_RELAY_ENABLED` / `GDRIVE_RELAY_AUTOSTART` | `1` / `1` | Master switch / start the watcher with the MCP server (autostart also needs a config file and ≥1 repo) |
-| `GDRIVE_RELAY_ROOT` | `patch-relay` | Drive folder name that holds `<repo>/inbox|applied|rejected` |
-| `GDRIVE_RELAY_INTERVAL_SEC` | `60` | Poll interval |
-| `GDRIVE_RELAY_WORKDIR` | `%LOCALAPPDATA%\gdrive-relay` (win) / `~/.cache/gdrive-relay` | Clones, downloaded patches, logs |
-| `GDRIVE_RELAY_PUSH` | `relay-branch` | `never` = apply+test only, then `needs_human` |
-| `GDRIVE_RELAY_ALLOW_REPO_CREATE` | `0` | Seed mode may create GitHub repos |
-| `GDRIVE_RELAY_GIT_TOKEN` | unset | GitHub token (also `GITHUB_TOKEN`/`GH_TOKEN`); env only, redacted from all Drive output |
-| `GDRIVE_RELAY_TEST_TIMEOUT_SEC` / `GDRIVE_RELAY_MAX_LOG_BYTES` | `900` / `1048576` | Per-repo default overridable in `relay.config.json` |
-| `GDRIVE_RELAY_MAX_PER_RUN` | `3` | Submissions processed per repo per cycle (`maxSubmissionsPerRun` in the JSON) |
-| `GDRIVE_RELAY_GIT_NAME` / `GDRIVE_RELAY_GIT_EMAIL` | `gdrive-relay` / `gdrive-relay@localhost` | Commit identity for relay-applied commits |
-| `GDRIVE_RELAY_MAX_FILE_BYTES` | `2147483648` (2 GB) | Per-file download cap; larger submissions are rejected (`file_too_large`) before download |
-| `GDRIVE_RELAY_CLAIM_LEASE_SEC` | `900` | How long one receiver owns a submission; another receiver takes over only after the lease expires (plus a per-submission local lock file) |
-| `GDRIVE_RELAY_IDLE_SUSPEND_SEC` | `300` | Plugin wake-up mode: suspend the in-process poller after this long without an MCP request; `0` keeps it polling. Does not affect `relay --watch` |
+| `GDRIVE_COLLAB_ENABLED` / `GDRIVE_COLLAB_AUTOSTART` | `1` / `1` | Master switch / start the continuous collab scan with the MCP server |
+| `GDRIVE_COLLAB_ROOT` | `agent-collab` | Drive folder holding `projects/index.json` and the published projects |
+| `GDRIVE_COLLAB_INTERVAL_SEC` | `120` | Collab change-detection interval |
+| `GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC` | `30` | Minimum gap between notifications for the same project (events are still recorded) |
+| `GDRIVE_COLLAB_SELF_AGENTS` | unset | Comma-separated `updatedBy` names that mean "this machine"; their pushes advance the version without notifying |
+| `GDRIVE_COLLAB_CURSOR` | `~/.cache/gdrive-collab/cursor.json` (`%LOCALAPPDATA%` on Windows) | Persisted Drive changes page token + last seen versions (mode `0600`) |

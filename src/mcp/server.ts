@@ -1,7 +1,13 @@
+import fs from "node:fs";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { DriveServiceInterface } from "../drive/service.js";
-import type { RelayServiceInterface } from "../relay/service.js";
+import type { CollabServiceInterface } from "../collab/watcher.js";
+import type {
+  DriveServiceInterface,
+  UpdateFileContentOptions,
+} from "../drive/service.js";
+
+const COLLAB_EVENTS_URI = "gdrive://collab/events";
 
 function formatJson(data: unknown): string {
   return JSON.stringify(data, null, 2);
@@ -15,14 +21,14 @@ function errorResult(err: unknown) {
   };
 }
 
-function relayUnavailable() {
+function collabUnavailable() {
   return {
     content: [
       {
         type: "text" as const,
         text:
-          "Error: patch-relay automation is not configured. Add relay.config.json (or " +
-          "GDRIVE_RELAY_CONFIG) and restart the server. See README → Relay microservice.",
+          "Error: the Drive-collab watcher is not available. Set GDRIVE_COLLAB_ENABLED=1 " +
+          "and restart the server. See README → Drive Collab.",
       },
     ],
     isError: true,
@@ -31,12 +37,61 @@ function relayUnavailable() {
 
 export function createDriveMcpServer(
   driveService: DriveServiceInterface,
-  relayService?: RelayServiceInterface
+  collabService?: CollabServiceInterface
 ): McpServer {
   const server = new McpServer({
     name: "gdrive-mcp-server",
     version: "1.0.0",
   });
+
+  /**
+   * A collaborator writes `state.json` last; remembering its `updatedBy` here
+   * lets the watcher ignore the version bump this same process just caused, so
+   * the modifying agent is never woken by its own push.
+   */
+  const noteCollabSelfWrite = (args: UpdateFileContentOptions): void => {
+    if (!collabService?.isTrackedStateFile?.(args.fileId)) return;
+    let raw = args.content;
+    if (raw === undefined && args.localFilePath) {
+      try {
+        raw = fs.readFileSync(args.localFilePath, "utf8");
+      } catch {
+        raw = undefined;
+      }
+    }
+    if (raw === undefined) return;
+    try {
+      const parsed = JSON.parse(raw) as { updatedBy?: unknown };
+      collabService.noteSelfWrite?.(
+        typeof parsed.updatedBy === "string" ? parsed.updatedBy : undefined
+      );
+    } catch {
+      /* not a state.json payload; nothing to remember */
+    }
+  };
+
+  // Drive-collab change notifications: a logging message wakes clients that
+  // surface server logs, and the resource update lets a client refresh
+  // gdrive://collab/events. Both are best-effort; pending events are also
+  // readable through the gdrive_collab_pending_changes tool.
+  if (collabService?.setNotifier) {
+    collabService.setNotifier((events) => {
+      void server
+        .sendLoggingMessage({
+          level: "info",
+          logger: "collab",
+          data: { type: "collab-changes", events },
+        })
+        .catch(() => {
+          /* client did not declare logging support */
+        });
+      void server.server
+        .sendResourceUpdated({ uri: COLLAB_EVENTS_URI })
+        .catch(() => {
+          /* client did not subscribe to the resource */
+        });
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // MCP Resource: Read any Drive file directly via gdrive://files/{fileId}
@@ -386,6 +441,13 @@ export function createDriveMcpServer(
     async (args) => {
       try {
         const file = await driveService.createFile(args);
+        if (args.content !== undefined || args.localFilePath !== undefined) {
+          noteCollabSelfWrite({
+            fileId: file.id,
+            content: args.content,
+            localFilePath: args.localFilePath,
+          });
+        }
         return { content: [{ type: "text", text: formatJson(file) }] };
       } catch (err) {
         return errorResult(err);
@@ -418,6 +480,7 @@ export function createDriveMcpServer(
     async (args) => {
       try {
         const updated = await driveService.updateFileContent(args);
+        noteCollabSelfWrite(args);
         return { content: [{ type: "text", text: formatJson(updated) }] };
       } catch (err) {
         return errorResult(err);
@@ -467,28 +530,7 @@ export function createDriveMcpServer(
   // ---------------------------------------------------------------------------
   // 10. Copy file
   // ---------------------------------------------------------------------------
-  server.registerTool(
-    "gdrive_copy_file",
-    {
-      title: "Copy File",
-      description: "Create a copy of an existing Google Drive file.",
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-      inputSchema: {
-        fileId: z.string().min(1).describe("The source file ID to copy."),
-        newName: z.string().optional().describe("Optional name for the copied file."),
-        parentId: z.string().optional().describe("Optional destination folder ID."),
-      },
-    },
-    async ({ fileId, newName, parentId }) => {
-      try {
-        const copied = await driveService.copyFile(fileId, newName, parentId);
-        return { content: [{ type: "text", text: formatJson(copied) }] };
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
+  
   // ---------------------------------------------------------------------------
   // 11. Trash or restore file
   // ---------------------------------------------------------------------------
@@ -519,291 +561,175 @@ export function createDriveMcpServer(
   );
 
   // ---------------------------------------------------------------------------
-  // 12. Permanently delete file (explicit confirmation safeguard)
+  // 11. Drive Collab: watch-marked projects and pending change events
   // ---------------------------------------------------------------------------
-  server.registerTool(
-    "gdrive_delete_file",
+  server.registerResource(
+    "collab-events",
+    COLLAB_EVENTS_URI,
     {
-      title: "Permanently Delete File",
+      title: "Drive Collab Change Events",
       description:
-        "IRREVERSIBLE: Permanently delete a file or folder bypassing the Trash. Prefer gdrive_trash_file unless permanent deletion is explicitly requested. Requires confirm=true.",
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        "Pending incremental-change events for the Drive-collab projects marked for watching.",
+      mimeType: "application/json",
+    },
+    async (uri) => {
+      const events = collabService ? collabService.pendingChanges({ limit: 200 }) : [];
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: formatJson({ events }),
+          },
+        ],
+      };
+    }
+  );
+
+  server.registerTool(
+    "gdrive_collab_list_projects",
+    {
+      title: "Drive Collab: List Projects",
+      description:
+        "List the projects registered in the Drive-collab index (slug, folder id, whether the watcher polls it, last seen version).",
+      annotations: { readOnlyHint: true, openWorldHint: true },
+      inputSchema: {},
+    },
+    async () => {
+      if (!collabService) return collabUnavailable();
+      try {
+        return { content: [{ type: "text", text: formatJson(await collabService.listProjects()) }] };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "gdrive_collab_mark_project",
+    {
+      title: "Drive Collab: Mark Project for Watching",
+      description:
+        "Add or remove a project slug from the watch list in projects/index.json. Watched projects are " +
+        "polled incrementally and produce change notifications; everything else is ignored.",
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       inputSchema: {
-        fileId: z.string().min(1).describe("The file or folder ID to permanently delete."),
-        confirm: z
-          .boolean()
-          .describe("Must be set to true to confirm irreversible permanent deletion."),
+        slug: z.string().min(1).describe("Project slug as registered in projects/index.json."),
+        watch: z.boolean().describe("true to watch for incremental changes, false to stop."),
       },
     },
-    async ({ fileId, confirm }) => {
-      if (!confirm) {
+    async ({ slug, watch }) => {
+      if (!collabService) return collabUnavailable();
+      try {
         return {
-          content: [
-            {
-              type: "text",
-              text: "Aborted: permanent deletion requires confirm=true. Use gdrive_trash_file for reversible deletion.",
-            },
-          ],
-          isError: true,
+          content: [{ type: "text", text: formatJson(await collabService.markProject(slug, watch)) }],
         };
-      }
-      try {
-        const result = await driveService.deleteFilePermanently(fileId);
-        return { content: [{ type: "text", text: formatJson(result) }] };
       } catch (err) {
         return errorResult(err);
       }
     }
   );
 
-  // ---------------------------------------------------------------------------
-  // 13. List permissions
-  // ---------------------------------------------------------------------------
   server.registerTool(
-    "gdrive_list_permissions",
+    "gdrive_collab_watch_start",
     {
-      title: "List File Permissions",
-      description: "List who has access to a Google Drive file or folder.",
-      annotations: { readOnlyHint: true, openWorldHint: true },
-      inputSchema: {
-        fileId: z.string().min(1).describe("The Google Drive file or folder ID."),
-      },
-    },
-    async ({ fileId }) => {
-      try {
-        const permissions = await driveService.listPermissions(fileId);
-        return { content: [{ type: "text", text: formatJson({ fileId, permissions }) }] };
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // ---------------------------------------------------------------------------
-  // 14. Manage sharing (grant or revoke)
-  // ---------------------------------------------------------------------------
-  server.registerTool(
-    "gdrive_manage_sharing",
-    {
-      title: "Manage File Sharing",
-      description: "Grant or revoke sharing permissions on a Google Drive file or folder.",
+      title: "Drive Collab: Start Watching",
+      description:
+        "Start the continuous incremental change watcher (it also autostarts with the MCP server). " +
+        "Each tick makes one Drive changes.list call and notifies only for watched projects.",
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-      inputSchema: {
-        action: z.enum(["grant", "revoke"]).describe("Whether to grant or revoke a permission."),
-        fileId: z.string().min(1).describe("The Google Drive file or folder ID."),
-        type: z
-          .enum(["user", "group", "domain", "anyone"])
-          .optional()
-          .describe("Required when action='grant': grantee type."),
-        role: z
-          .enum(["reader", "commenter", "writer"])
-          .optional()
-          .describe("Required when action='grant': access role."),
-        emailAddress: z
-          .string()
-          .email()
-          .optional()
-          .describe("Email address when type is 'user' or 'group'."),
-        domain: z
-          .string()
-          .optional()
-          .describe("Domain name when type is 'domain'."),
-        sendNotificationEmail: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Whether Google should email the recipient (default: false)."),
-        permissionId: z
-          .string()
-          .optional()
-          .describe("Required when action='revoke': the permission ID to remove."),
-      },
+      inputSchema: {},
     },
-    async (args) => {
+    async () => {
+      if (!collabService) return collabUnavailable();
       try {
-        if (args.action === "grant") {
-          if (!args.type || !args.role) {
-            return {
-              content: [
-                { type: "text", text: "Error: 'type' and 'role' are required when action='grant'." },
-              ],
-              isError: true,
-            };
-          }
-          const permission = await driveService.shareFile({
-            fileId: args.fileId,
-            type: args.type,
-            role: args.role,
-            emailAddress: args.emailAddress,
-            domain: args.domain,
-            sendNotificationEmail: args.sendNotificationEmail,
-          });
-          return { content: [{ type: "text", text: formatJson(permission) }] };
-        }
-
-        if (!args.permissionId) {
-          return {
-            content: [
-              { type: "text", text: "Error: 'permissionId' is required when action='revoke'." },
-            ],
-            isError: true,
-          };
-        }
-        const revoked = await driveService.revokePermission(args.fileId, args.permissionId);
-        return { content: [{ type: "text", text: formatJson(revoked) }] };
+        return { content: [{ type: "text", text: formatJson(collabService.startWatch()) }] };
       } catch (err) {
         return errorResult(err);
       }
     }
   );
 
-  // ---------------------------------------------------------------------------
-  // 15. Relay: run one automation cycle now
-  // ---------------------------------------------------------------------------
   server.registerTool(
-    "gdrive_relay_check_now",
+    "gdrive_collab_watch_stop",
     {
-      title: "Patch Relay: Check Now",
-      description:
-        "Run one patch-relay automation cycle immediately: scan <root>/<repo>/inbox for submissions, verify, test, push to a relay branch (or create the repository in seed mode) and write feedback to Drive. Set wait=false to start it in the background.",
+      title: "Drive Collab: Stop Watching",
+      description: "Stop the incremental change watcher. Pending events stay readable.",
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-      inputSchema: {
-        wait: z
-          .boolean()
-          .optional()
-          .default(true)
-          .describe("true: wait for the cycle and return its summary; false: return immediately."),
-      },
+      inputSchema: {},
     },
-    async ({ wait }) => {
-      if (!relayService) return relayUnavailable();
+    async () => {
+      if (!collabService) return collabUnavailable();
       try {
-        const result = await relayService.checkNow({ wait });
-        return { content: [{ type: "text", text: formatJson(result) }] };
+        return { content: [{ type: "text", text: formatJson(collabService.stopWatch()) }] };
       } catch (err) {
         return errorResult(err);
       }
     }
   );
 
-  // ---------------------------------------------------------------------------
-  // 16. Relay: list submissions
-  // ---------------------------------------------------------------------------
   server.registerTool(
-    "gdrive_relay_list_submissions",
+    "gdrive_collab_watch_status",
     {
-      title: "Patch Relay: List Submissions",
+      title: "Drive Collab: Watch Status",
       description:
-        "List patch-relay submissions (inbox/applied/rejected) with their latest status state and age.",
+        "Report whether the collab watcher is running, which projects are watched, the last " +
+        "detection path used (changes API or metadata fallback) and any last error.",
       annotations: { readOnlyHint: true, openWorldHint: true },
-      inputSchema: {
-        repo: z
-          .string()
-          .optional()
-          .describe("Only list submissions for this repository folder name."),
-      },
+      inputSchema: {},
     },
-    async ({ repo }) => {
-      if (!relayService) return relayUnavailable();
+    async () => {
+      if (!collabService) return collabUnavailable();
       try {
-        const rows = await relayService.listSubmissions({ repo });
-        return { content: [{ type: "text", text: formatJson(rows) }] };
+        return { content: [{ type: "text", text: formatJson(collabService.status()) }] };
       } catch (err) {
         return errorResult(err);
       }
     }
   );
 
-  // ---------------------------------------------------------------------------
-  // 17. Relay: read feedback for one submission
-  // ---------------------------------------------------------------------------
   server.registerTool(
-    "gdrive_relay_read_feedback",
+    "gdrive_collab_pending_changes",
     {
-      title: "Patch Relay: Read Feedback",
+      title: "Drive Collab: Pending Changes",
       description:
-        "Read the receiver's feedback.md, result.json / reject.json / needs-human.json and status.json for one submission (use gdrive_relay_list_submissions to find names).",
+        "Return incremental-change events detected for watched projects. Use sinceSeq to read only new " +
+        "events; waitSec long-polls for the next event (max 60) so an agent can wait instead of polling.",
       annotations: { readOnlyHint: true, openWorldHint: true },
       inputSchema: {
-        repo: z.string().min(1).describe("Repository folder name under the relay root."),
-        submission: z
-          .string()
+        sinceSeq: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .default(0)
+          .describe("Only return events with a sequence number greater than this."),
+        limit: z
+          .number()
+          .int()
           .min(1)
-          .describe("Submission folder name, or quick_*.patch file name."),
+          .max(200)
+          .optional()
+          .default(50)
+          .describe("Maximum number of events to return."),
+        waitSec: z
+          .number()
+          .int()
+          .min(0)
+          .max(60)
+          .optional()
+          .default(0)
+          .describe("Seconds to wait for the next event; 0 returns immediately."),
       },
     },
-    async ({ repo, submission }) => {
-      if (!relayService) return relayUnavailable();
+    async ({ sinceSeq, limit, waitSec }) => {
+      if (!collabService) return collabUnavailable();
       try {
-        const view = await relayService.readFeedback(repo, submission);
-        return { content: [{ type: "text", text: formatJson(view) }] };
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // ---------------------------------------------------------------------------
-  // 18. Relay: start watching
-  // ---------------------------------------------------------------------------
-  server.registerTool(
-    "gdrive_relay_watch_start",
-    {
-      title: "Patch Relay: Start Watching",
-      description:
-        "Start the background loop that checks Drive for submissions every interval (default 60 s). " +
-        "Calling this also switches a plugin-armed (on-demand) loop to continuous polling without idle suspension.",
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-      inputSchema: {},
-    },
-    async () => {
-      if (!relayService) return relayUnavailable();
-      try {
-        return { content: [{ type: "text", text: formatJson(relayService.startWatch()) }] };
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // ---------------------------------------------------------------------------
-  // 19. Relay: stop watching
-  // ---------------------------------------------------------------------------
-  server.registerTool(
-    "gdrive_relay_watch_stop",
-    {
-      title: "Patch Relay: Stop Watching",
-      description: "Stop the background relay loop (a cycle already running is allowed to finish).",
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-      inputSchema: {},
-    },
-    async () => {
-      if (!relayService) return relayUnavailable();
-      try {
-        return { content: [{ type: "text", text: formatJson(relayService.stopWatch()) }] };
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // ---------------------------------------------------------------------------
-  // 20. Relay: watch status
-  // ---------------------------------------------------------------------------
-  server.registerTool(
-    "gdrive_relay_watch_status",
-    {
-      title: "Patch Relay: Watch Status",
-      description:
-        "Report whether the relay loop is watching, whether it runs on demand (woken by MCP requests) " +
-        "or is suspended after idle time, when it last ran, its last summary and the effective (redacted) configuration.",
-      annotations: { readOnlyHint: true, openWorldHint: true },
-      inputSchema: {},
-    },
-    async () => {
-      if (!relayService) return relayUnavailable();
-      try {
-        return { content: [{ type: "text", text: formatJson(relayService.status()) }] };
+        const events =
+          waitSec > 0
+            ? await collabService.waitForChanges({ sinceSeq, limit, timeoutSec: waitSec })
+            : collabService.pendingChanges({ sinceSeq, limit });
+        return { content: [{ type: "text", text: formatJson({ events }) }] };
       } catch (err) {
         return errorResult(err);
       }

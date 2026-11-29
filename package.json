@@ -1,7 +1,7 @@
 {
   "name": "gdrive-mcp-server",
   "version": "1.0.0",
-  "description": "Standard Model Context Protocol (MCP) Server for Google Drive with OAuth 2.0 and full read/write support",
+  "description": "MCP server for Google Drive (OAuth 2.0, read/write) with Drive-collab project sharing and incremental change watching",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -13,9 +13,7 @@
     "start": "node dist/index.js",
     "auth": "node dist/index.js auth",
     "auth:status": "node dist/index.js auth-status",
-    "relay": "node dist/index.js relay",
-    "relay:watch": "node dist/index.js relay --watch",
-    "relay:status": "node dist/index.js relay --status",
+    "collab:status": "node dist/index.js collab-status",
     "test": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js"
   },
   "keywords": [

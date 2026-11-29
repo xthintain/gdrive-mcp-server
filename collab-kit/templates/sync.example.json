@@ -1,0 +1,8 @@
+{
+  "protocol": 2,
+  "slug": "example-project",
+  "manifestVersion": 3,
+  "files": {
+    "src/cache.ts": "9f2c000000000000000000000000000000000000000000000000000000000000"
+  }
+}

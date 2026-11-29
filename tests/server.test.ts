@@ -2,34 +2,28 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { CollabServiceInterface } from "../src/collab/watcher.js";
+import type {
+  CollabChangeEvent,
+  CollabPendingOptions,
+  CollabProjectView,
+  CollabWaitOptions,
+  CollabWatchStatus,
+} from "../src/collab/types.js";
 import type {
   CreateFileOptions,
+  DriveChangesPage,
   DriveFileContent,
   DriveFileListResult,
   DriveFileMetadata,
-  DrivePermission,
   DriveServiceInterface,
   SearchFilesOptions,
-  ShareFileOptions,
   UpdateFileContentOptions,
   UpdateFileMetadataOptions,
 } from "../src/drive/service.js";
 import { createDriveMcpServer } from "../src/mcp/server.js";
-import type {
-  CheckNowOptions,
-  CheckNowResult,
-  RelayServiceInterface,
-  RelayStatusView,
-} from "../src/relay/service.js";
-import type {
-  RelayFeedbackView,
-  RelayRunSummary,
-  SubmissionRow,
-} from "../src/relay/types.js";
 
 class MockDriveService implements DriveServiceInterface {
-  public deletedIds: string[] = [];
-
   async searchFiles(options: SearchFilesOptions): Promise<DriveFileListResult> {
     return {
       files: [
@@ -136,14 +130,6 @@ class MockDriveService implements DriveServiceInterface {
     };
   }
 
-  async copyFile(fileId: string, newName?: string): Promise<DriveFileMetadata> {
-    return {
-      id: `${fileId}-copy`,
-      name: newName ?? "Copy of File",
-      mimeType: "text/plain",
-    };
-  }
-
   async setTrashed(fileId: string, trashed: boolean): Promise<DriveFileMetadata> {
     return {
       id: fileId,
@@ -153,104 +139,82 @@ class MockDriveService implements DriveServiceInterface {
     };
   }
 
-  async deleteFilePermanently(fileId: string): Promise<{ fileId: string; deleted: true }> {
-    this.deletedIds.push(fileId);
-    return { fileId, deleted: true };
+  async getChangesStartPageToken(): Promise<string> {
+    return "start-token";
   }
 
-  async listPermissions(): Promise<DrivePermission[]> {
-    return [
-      { id: "perm-1", type: "user", role: "writer", emailAddress: "alice@example.com" },
-    ];
-  }
-
-  async shareFile(options: ShareFileOptions): Promise<DrivePermission> {
-    return {
-      id: "perm-new",
-      type: options.type,
-      role: options.role,
-      emailAddress: options.emailAddress,
-      domain: options.domain,
-    };
-  }
-
-  async revokePermission(fileId: string, permissionId: string) {
-    return { fileId, permissionId, revoked: true as const };
+  async listChanges(): Promise<DriveChangesPage> {
+    return { changes: [] };
   }
 }
 
-function statusView(watching: boolean): RelayStatusView {
+function collabStatusView(watching: boolean): CollabWatchStatus {
   return {
     enabled: true,
     running: false,
     watching,
-    onDemand: true,
-    suspended: !watching,
-    idleSuspendSec: 300,
-    intervalSec: 60,
-    config: { repos: ["demo"] },
+    intervalSec: 120,
+    watchedProjects: ["demo"],
+    pendingEvents: 0,
+    lastDetection: "none",
   };
 }
 
-class MockRelayService implements RelayServiceInterface {
-  public checkCalls = 0;
+class MockCollabService implements CollabServiceInterface {
   public watched = false;
-  public wakes = 0;
+  public marked: Array<{ slug: string; watch: boolean }> = [];
+  public selfWrites: Array<string | undefined> = [];
+  public trackedFiles = new Set<string>(["state-1"]);
+  private events: CollabChangeEvent[] = [];
 
-  async checkNow(options: CheckNowOptions = {}): Promise<CheckNowResult> {
-    this.checkCalls += 1;
-    const summary: RelayRunSummary = {
-      runId: "relay-test",
-      startedAt: "2026-01-01T00:00:00.000Z",
-      finishedAt: "2026-01-01T00:00:01.000Z",
-      processed: 1,
-      skipped: 0,
-      results: [{ repo: "demo", submission: "quick_20260101T000000Z_abc1234_0123456789ab_fix.patch", state: "applied" }],
-      errors: [],
-    };
-    return { started: true, running: false, summary, lastRun: summary };
+  async listProjects(): Promise<CollabProjectView[]> {
+    return [{ slug: "demo", folderId: "collab-1", watched: true, version: 3, phase: "working" }];
   }
 
-  async listSubmissions(filter: { repo?: string } = {}): Promise<SubmissionRow[]> {
-    return [
-      {
-        repo: filter.repo ?? "demo",
-        area: "inbox",
-        submission: "series_20260101T000000Z_main",
-        mode: "series",
-        state: "uploaded",
-      },
-    ];
+  async markProject(slug: string, watch: boolean): Promise<CollabProjectView> {
+    this.marked.push({ slug, watch });
+    return { slug, folderId: "collab-1", watched: watch };
   }
 
-  async readFeedback(repo: string, submission: string): Promise<RelayFeedbackView> {
-    return { repo, submission, state: "applied", feedback: "# applied\n" };
+  pendingChanges(options: CollabPendingOptions = {}): CollabChangeEvent[] {
+    return this.events.filter((event) => event.seq > (options.sinceSeq ?? 0));
   }
 
-  startWatch(options: { onDemand?: boolean } = {}): RelayStatusView {
-    void options;
+  async waitForChanges(options: CollabWaitOptions = {}): Promise<CollabChangeEvent[]> {
+    return this.pendingChanges(options);
+  }
+
+  startWatch(): CollabWatchStatus {
     this.watched = true;
-    return statusView(true);
+    return collabStatusView(true);
   }
 
-  stopWatch(): RelayStatusView {
+  stopWatch(): CollabWatchStatus {
     this.watched = false;
-    return statusView(false);
+    return collabStatusView(false);
   }
 
-  status(): RelayStatusView {
-    return statusView(this.watched);
+  status(): CollabWatchStatus {
+    return collabStatusView(this.watched);
   }
 
-  wake(): void {
-    this.wakes += 1;
+  isTrackedStateFile(fileId: string): boolean {
+    return this.trackedFiles.has(fileId);
+  }
+
+  noteSelfWrite(updatedBy?: string): void {
+    this.selfWrites.push(updatedBy);
+  }
+
+  setNotifier(): void {
+    /* no-op */
   }
 }
 
 describe("Google Drive MCP Server", () => {
   const mockDrive = new MockDriveService();
-  const mockRelay = new MockRelayService();
-  const server = createDriveMcpServer(mockDrive, mockRelay);
+  const mockCollab = new MockCollabService();
+  const server = createDriveMcpServer(mockDrive, mockCollab);
   const client = new Client({ name: "test-client", version: "1.0.0" });
 
   before(async () => {
@@ -266,26 +230,22 @@ describe("Google Drive MCP Server", () => {
     await server.close();
   });
 
-  it("registers all 20 expected read/write/relay tools", async () => {
+  it("registers the 10 Drive and 6 collab tools", async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
-      "gdrive_copy_file",
+      "gdrive_collab_list_projects",
+      "gdrive_collab_mark_project",
+      "gdrive_collab_pending_changes",
+      "gdrive_collab_watch_start",
+      "gdrive_collab_watch_status",
+      "gdrive_collab_watch_stop",
       "gdrive_create_file",
       "gdrive_create_folder",
-      "gdrive_delete_file",
       "gdrive_download_file",
       "gdrive_get_file_metadata",
       "gdrive_list_folder",
-      "gdrive_list_permissions",
-      "gdrive_manage_sharing",
       "gdrive_read_file",
-      "gdrive_relay_check_now",
-      "gdrive_relay_list_submissions",
-      "gdrive_relay_read_feedback",
-      "gdrive_relay_watch_start",
-      "gdrive_relay_watch_status",
-      "gdrive_relay_watch_stop",
       "gdrive_search_files",
       "gdrive_trash_file",
       "gdrive_update_file_content",
@@ -293,35 +253,75 @@ describe("Google Drive MCP Server", () => {
     ]);
   });
 
-  it("exposes relay automation tools backed by the relay service", async () => {
-    const check = await client.callTool({
-      name: "gdrive_relay_check_now",
-      arguments: { wait: true },
-    });
-    const parsed = JSON.parse((check.content as Array<{ text: string }>)[0].text);
-    assert.equal(parsed.summary.processed, 1);
-    assert.equal(mockRelay.checkCalls, 1);
-
-    const list = await client.callTool({
-      name: "gdrive_relay_list_submissions",
-      arguments: { repo: "demo" },
+  it("exposes Drive-collab watcher tools and the events resource", async () => {
+    const projects = await client.callTool({
+      name: "gdrive_collab_list_projects",
+      arguments: {},
     });
     assert.equal(
-      JSON.parse((list.content as Array<{ text: string }>)[0].text)[0].state,
-      "uploaded"
+      JSON.parse((projects.content as Array<{ text: string }>)[0].text)[0].slug,
+      "demo"
     );
 
+    const marked = await client.callTool({
+      name: "gdrive_collab_mark_project",
+      arguments: { slug: "demo", watch: true },
+    });
+    assert.equal(
+      JSON.parse((marked.content as Array<{ text: string }>)[0].text).watched,
+      true
+    );
+    assert.deepEqual(mockCollab.marked, [{ slug: "demo", watch: true }]);
+
     const started = await client.callTool({
-      name: "gdrive_relay_watch_start",
+      name: "gdrive_collab_watch_start",
       arguments: {},
     });
     assert.equal(JSON.parse((started.content as Array<{ text: string }>)[0].text).watching, true);
 
+    const pending = await client.callTool({
+      name: "gdrive_collab_pending_changes",
+      arguments: { sinceSeq: 0, limit: 10, waitSec: 0 },
+    });
+    assert.deepEqual(
+      JSON.parse((pending.content as Array<{ text: string }>)[0].text).events,
+      []
+    );
+
+    const resource = await client.readResource({ uri: "gdrive://collab/events" });
+    assert.deepEqual(
+      JSON.parse((resource.contents[0] as { text: string }).text).events,
+      []
+    );
+
     const stopped = await client.callTool({
-      name: "gdrive_relay_watch_stop",
+      name: "gdrive_collab_watch_stop",
       arguments: {},
     });
     assert.equal(JSON.parse((stopped.content as Array<{ text: string }>)[0].text).watching, false);
+  });
+
+  it("remembers updatedBy when this process writes a tracked state.json", async () => {
+    await client.callTool({
+      name: "gdrive_update_file_content",
+      arguments: {
+        fileId: "state-1",
+        mimeType: "application/json",
+        content: JSON.stringify({ protocol: 1, version: 2, updatedBy: "Nova" }),
+      },
+    });
+    assert.deepEqual(mockCollab.selfWrites, ["Nova"]);
+
+    mockCollab.selfWrites.length = 0;
+    await client.callTool({
+      name: "gdrive_update_file_content",
+      arguments: {
+        fileId: "unrelated-1",
+        mimeType: "application/json",
+        content: JSON.stringify({ updatedBy: "Ignored" }),
+      },
+    });
+    assert.deepEqual(mockCollab.selfWrites, []);
   });
 
   it("searches files and returns JSON results", async () => {
@@ -393,45 +393,6 @@ describe("Google Drive MCP Server", () => {
     assert.equal(
       JSON.parse((trashRes.content as Array<{ text: string }>)[0].text).trashed,
       true
-    );
-  });
-
-  it("blocks permanent deletion unless confirm=true", async () => {
-    const blocked = await client.callTool({
-      name: "gdrive_delete_file",
-      arguments: { fileId: "file-123", confirm: false },
-    });
-    assert.equal(blocked.isError, true);
-    assert.equal(mockDrive.deletedIds.length, 0);
-
-    const allowed = await client.callTool({
-      name: "gdrive_delete_file",
-      arguments: { fileId: "file-123", confirm: true },
-    });
-    assert.equal(allowed.isError, undefined);
-    assert.deepEqual(mockDrive.deletedIds, ["file-123"]);
-  });
-
-  it("manages sharing permissions and validates required arguments", async () => {
-    const invalid = await client.callTool({
-      name: "gdrive_manage_sharing",
-      arguments: { action: "grant", fileId: "doc-1" },
-    });
-    assert.equal(invalid.isError, true);
-
-    const granted = await client.callTool({
-      name: "gdrive_manage_sharing",
-      arguments: {
-        action: "grant",
-        fileId: "doc-1",
-        type: "user",
-        role: "reader",
-        emailAddress: "bob@example.com",
-      },
-    });
-    assert.equal(
-      JSON.parse((granted.content as Array<{ text: string }>)[0].text).emailAddress,
-      "bob@example.com"
     );
   });
 

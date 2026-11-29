@@ -1,0 +1,17 @@
+{
+  "protocol": 2,
+  "version": 3,
+  "generatedAt": "2026-11-29T06:00:00Z",
+  "generatedBy": "Nova",
+  "files": {
+    "src/cache.ts": {
+      "fileId": "1FileExampleId",
+      "sha256": "9f2c000000000000000000000000000000000000000000000000000000000000",
+      "size": 12345,
+      "mimeType": "text/typescript",
+      "updatedAt": "2026-11-29T05:59:40Z",
+      "updatedBy": "Nova",
+      "version": 3
+    }
+  }
+}

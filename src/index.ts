@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import path from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   checkAuthStatus,
@@ -7,26 +6,20 @@ import {
   runInteractiveAuth,
 } from "./auth/oauth.js";
 import { loadConfig, type AppConfig } from "./config.js";
+import { loadCollabConfig, describeCollabConfig } from "./collab/config.js";
+import { DriveCollabStore } from "./collab/store.js";
+import { CollabWatcher } from "./collab/watcher.js";
 import { GoogleDriveService } from "./drive/service.js";
 import { createDriveMcpServer } from "./mcp/server.js";
-import { attachRelayWake } from "./mcp/wake.js";
-import { spawnCommandRunner } from "./relay/command.js";
-import { describeRelayConfig, loadRelayConfig, type RelayConfig } from "./relay/config.js";
-import { RelayEngine } from "./relay/engine.js";
-import { GitWorkspace } from "./relay/git.js";
-import { RelayService } from "./relay/service.js";
-import { DriveRelayStore } from "./relay/store.js";
 
 function printHelp(): void {
-  console.error(`gdrive-mcp-server - Standard MCP Server for Google Drive (OAuth 2.0, Read/Write)
+  console.error(`gdrive-mcp-server - MCP server for Google Drive + Drive-collab (OAuth 2.0)
 
 Usage:
   gdrive-mcp-server               Start the MCP server over stdio (for local agents)
   gdrive-mcp-server auth          Run interactive OAuth 2.0 browser authorization
   gdrive-mcp-server auth-status   Inspect credentials & token status
-  gdrive-mcp-server relay         Run one patch-relay automation cycle
-  gdrive-mcp-server relay --watch Watch Drive and process submissions every interval
-  gdrive-mcp-server relay --status  Print relay config, loop state and submissions
+  gdrive-mcp-server collab-status Print collab watcher config as JSON
   gdrive-mcp-server --help        Show this help message
 
 Environment Variables:
@@ -37,92 +30,15 @@ Environment Variables:
   GDRIVE_REFRESH_TOKEN_TTL_DAYS   Refresh token lifetime guess (default: 7; 0 disables)
   GDRIVE_REFRESH_WARNING_DAYS     Warn when fewer days than this remain (default: 2)
 
-Relay (patch-relay microservice):
-  GDRIVE_RELAY_CONFIG       relay.config.json path (else ./relay.config.json,
-                            the server directory, or ~/.config/gdrive-mcp/)
-  GDRIVE_RELAY_ENABLED      Master switch (default: on)
-  GDRIVE_RELAY_AUTOSTART    Start the watcher with the MCP server (default: on)
-  GDRIVE_RELAY_ROOT         Drive folder name (default: patch-relay)
-  GDRIVE_RELAY_INTERVAL_SEC Check interval (default: 60)
-  GDRIVE_RELAY_WORKDIR      Local clones / patches / logs directory
-  GDRIVE_RELAY_PUSH         relay-branch (default) | never
-  GDRIVE_RELAY_ALLOW_REPO_CREATE  Allow seed mode to create GitHub repos (default: off)
-  GDRIVE_RELAY_IDLE_SUSPEND_SEC   Plugin mode: poll only while requests arrive; 0 = never pause
-  GDRIVE_RELAY_GIT_TOKEN    GitHub token for push/repo creation (env only, never written)
+Drive collab (agent-collab/):
+  GDRIVE_COLLAB_ENABLED     Master switch (default: on)
+  GDRIVE_COLLAB_AUTOSTART   Start the scanner with the MCP server (default: on)
+  GDRIVE_COLLAB_ROOT        Drive folder name (default: agent-collab)
+  GDRIVE_COLLAB_INTERVAL_SEC  Scan interval (default: 120)
+  GDRIVE_COLLAB_NOTIFY_COOLDOWN_SEC  Per-project notification cooldown (default: 30)
+  GDRIVE_COLLAB_SELF_AGENTS Comma-separated updatedBy names that mean "this machine"
+  GDRIVE_COLLAB_CURSOR      Persisted changes cursor path
 `);
-}
-
-function createRelayService(drive: GoogleDriveService, relayConfig: RelayConfig): RelayService {
-  const runner = spawnCommandRunner(Math.max(relayConfig.maxLogBytes * 2, 1024 * 1024));
-  const store = new DriveRelayStore(drive);
-  const git = new GitWorkspace(
-    runner,
-    relayConfig.gitToken,
-    { name: relayConfig.gitUserName, email: relayConfig.gitUserEmail },
-    { hooksPath: path.join(relayConfig.workdir, "git-hooks-empty") }
-  );
-  const engine = new RelayEngine({
-    store,
-    git,
-    runner,
-    config: relayConfig,
-    log: (line) => console.error(line),
-  });
-  return new RelayService(engine, relayConfig);
-}
-
-async function runRelayCli(appConfig: AppConfig, args: string[]): Promise<void> {
-  const relayConfig = loadRelayConfig();
-  for (const warning of relayConfig.warnings) console.error(`[relay] ${warning}`);
-
-  const authClient = loadAuthorizedClient(appConfig);
-  const drive = new GoogleDriveService(authClient, appConfig.maxReadBytes);
-  const service = createRelayService(drive, relayConfig);
-
-  if (args.includes("--status")) {
-    const [status, submissions] = await Promise.all([
-      Promise.resolve(service.status()),
-      service.listSubmissions(),
-    ]);
-    console.log(JSON.stringify({ status, submissions }, null, 2));
-    return;
-  }
-
-  if (!relayConfig.enabled) {
-    console.error(
-      "[relay] disabled: set GDRIVE_RELAY_ENABLED=1 or set enabled to true in relay.config.json"
-    );
-    process.exitCode = 1;
-    return;
-  }
-
-  if (args.includes("--watch")) {
-    service.startWatch();
-    console.error(
-      `[relay] watching "${relayConfig.driveRootName}" every ${relayConfig.intervalSec}s (Ctrl-C to stop)`
-    );
-    await new Promise<void>((resolve) => {
-      const stop = () => {
-        service.stopWatch();
-        // Give the in-flight check a chance to finish, but never block Ctrl-C
-        // for longer than the grace period.
-        const grace = setTimeout(() => process.exit(0), 10_000);
-        grace.unref();
-        void service.drain().finally(() => {
-          clearTimeout(grace);
-          resolve();
-        });
-      };
-      process.on("SIGINT", stop);
-      process.on("SIGTERM", stop);
-    });
-    return;
-  }
-
-  const result = await service.checkNow({ wait: true });
-  console.log(
-    JSON.stringify({ config: describeRelayConfig(relayConfig), run: result }, null, 2)
-  );
 }
 
 /**
@@ -174,11 +90,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === "relay") {
-    await runRelayCli(config, process.argv.slice(3));
-    return;
-  }
-
   if (command === "auth-status") {
     const status = checkAuthStatus(config);
     console.error(JSON.stringify(status, null, 2));
@@ -201,45 +112,41 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "collab-status") {
+    console.log(JSON.stringify(describeCollabConfig(loadCollabConfig()), null, 2));
+    return;
+  }
+
   // Default: start MCP server over stdio.
   // Never write non-protocol output to stdout!
   const authClient = loadAuthorizedClient(config);
   const driveService = new GoogleDriveService(authClient, config.maxReadBytes);
 
-  const relayConfig = loadRelayConfig();
-  const relayService = relayConfig.enabled
-    ? createRelayService(driveService, relayConfig)
+  const collabConfig = loadCollabConfig();
+  const collabService = collabConfig.enabled
+    ? new CollabWatcher(
+        new DriveCollabStore(driveService),
+        collabConfig,
+        (line) => console.error(line)
+      )
     : undefined;
 
-  const server = createDriveMcpServer(driveService, relayService);
+  const server = createDriveMcpServer(driveService, collabService);
   const transport = new StdioServerTransport();
-
-  // Plugin wake-up: the relay polls only while this server is being used, and
-  // suspends its timer after `idleSuspendSec` without an MCP request.
-  if (relayService) attachRelayWake(transport, relayService);
 
   await server.connect(transport);
   console.error("[gdrive-mcp] Server running on stdio.");
   warnIfAuthorizationAges(config);
 
-  for (const warning of relayConfig.warnings) console.error(`[relay] ${warning}`);
-  if (relayService) {
-    const configuredRepos = Object.keys(relayConfig.repos).length;
-    if (relayConfig.autoStart && relayConfig.configPath && configuredRepos > 0) {
-      relayService.startWatch({ onDemand: true });
-      const behaviour =
-        relayConfig.idleSuspendSec > 0
-          ? `while requests arrive and suspends after ${relayConfig.idleSuspendSec}s idle`
-          : `while requests arrive and never suspends on idle`;
+  if (collabService) {
+    if (collabConfig.autoStart) {
+      collabService.startWatch();
       console.error(
-        `[relay] wakes with this plugin: "${relayConfig.driveRootName}" is checked every ` +
-          `${relayConfig.intervalSec}s ${behaviour} (${configuredRepos} repo(s) configured)`
-      );
-    } else if (configuredRepos === 0) {
-      console.error(
-        "[relay] no repos configured in relay.config.json - tools are available but nothing is watched"
+        `[collab] scanning "${collabConfig.rootName}" every ${collabConfig.intervalSec}s`
       );
     }
+  } else {
+    console.error("[collab] watcher disabled (GDRIVE_COLLAB_ENABLED=0)");
   }
 
   let stopping = false;
@@ -247,25 +154,16 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     console.error("[gdrive-mcp] Shutting down...");
-    relayService?.stopWatch();
-    if (relayService) {
-      // Do not kill `git am`/tests mid-submission: that leaves the submission
-      // claimed until its lease expires. Wait a bounded time instead.
-      const grace = new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 10_000);
-        timer.unref();
-      });
-      await Promise.race([relayService.drain(), grace]);
-    }
+    collabService?.stopWatch();
     await server.close();
     process.exit(0);
   };
 
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-  // A client that closes stdin (EOF) without a signal would otherwise leave a
-  // ref'd continuous watch — switched on by gdrive_relay_watch_start — keeping
-  // this process alive with nobody attached.
+  // A client that closes stdin (EOF) without a signal would otherwise leave the
+  // process alive with nobody attached (StdioServerTransport never fires
+  // onclose on EOF).
   process.stdin.on("end", () => void shutdown());
 }
 

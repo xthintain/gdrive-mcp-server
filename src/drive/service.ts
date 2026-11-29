@@ -37,6 +37,24 @@ export interface DriveFileListResult {
   nextPageToken?: string;
 }
 
+/** One entry of the Drive changes feed (only the fields the collab watcher uses). */
+export interface DriveChange {
+  fileId: string;
+  removed: boolean;
+  name?: string;
+  mimeType?: string;
+  parents?: string[];
+  modifiedTime?: string;
+}
+
+export interface DriveChangesPage {
+  changes: DriveChange[];
+  /** Present once the feed is drained; persist it as the next page token. */
+  newStartPageToken?: string;
+  /** Present when more pages are available before the feed is drained. */
+  nextPageToken?: string;
+}
+
 export interface DriveFileContent {
   fileId: string;
   name: string;
@@ -46,15 +64,6 @@ export interface DriveFileContent {
   content: string;
   byteLength: number;
   exported: boolean;
-}
-
-export interface DrivePermission {
-  id: string;
-  type: string;
-  role: string;
-  emailAddress?: string;
-  domain?: string;
-  displayName?: string;
 }
 
 export interface SearchFilesOptions {
@@ -97,15 +106,6 @@ export interface UpdateFileMetadataOptions {
   removeParents?: string[];
 }
 
-export interface ShareFileOptions {
-  fileId: string;
-  type: "user" | "group" | "domain" | "anyone";
-  role: "reader" | "commenter" | "writer";
-  emailAddress?: string;
-  domain?: string;
-  sendNotificationEmail?: boolean;
-}
-
 export interface DriveServiceInterface {
   searchFiles(options: SearchFilesOptions): Promise<DriveFileListResult>;
   listFolder(folderId?: string, pageSize?: number, pageToken?: string): Promise<DriveFileListResult>;
@@ -120,12 +120,11 @@ export interface DriveServiceInterface {
   createFile(options: CreateFileOptions): Promise<DriveFileMetadata>;
   updateFileContent(options: UpdateFileContentOptions): Promise<DriveFileMetadata>;
   updateFileMetadata(options: UpdateFileMetadataOptions): Promise<DriveFileMetadata>;
-  copyFile(fileId: string, newName?: string, parentId?: string): Promise<DriveFileMetadata>;
   setTrashed(fileId: string, trashed: boolean): Promise<DriveFileMetadata>;
-  deleteFilePermanently(fileId: string): Promise<{ fileId: string; deleted: true }>;
-  listPermissions(fileId: string): Promise<DrivePermission[]>;
-  shareFile(options: ShareFileOptions): Promise<DrivePermission>;
-  revokePermission(fileId: string, permissionId: string): Promise<{ fileId: string; permissionId: string; revoked: true }>;
+  /** Starting page token for incremental change detection. */
+  getChangesStartPageToken(): Promise<string>;
+  /** Incremental changes since the token (cheaper than scanning folders). */
+  listChanges(pageToken: string, pageSize?: number): Promise<DriveChangesPage>;
 }
 
 function escapeQueryValue(value: string): string {
@@ -501,23 +500,6 @@ export class GoogleDriveService implements DriveServiceInterface {
     return mapFileMetadata(res.data);
   }
 
-  async copyFile(
-    fileId: string,
-    newName?: string,
-    parentId?: string
-  ): Promise<DriveFileMetadata> {
-    const res = await this.drive.files.copy({
-      fileId,
-      requestBody: {
-        name: newName,
-        parents: parentId ? [parentId] : undefined,
-      },
-      fields: FILE_METADATA_FIELDS,
-      supportsAllDrives: true,
-    });
-    return mapFileMetadata(res.data);
-  }
-
   async setTrashed(fileId: string, trashed: boolean): Promise<DriveFileMetadata> {
     const res = await this.drive.files.update({
       fileId,
@@ -528,63 +510,39 @@ export class GoogleDriveService implements DriveServiceInterface {
     return mapFileMetadata(res.data);
   }
 
-  async deleteFilePermanently(fileId: string): Promise<{ fileId: string; deleted: true }> {
-    await this.drive.files.delete({
-      fileId,
-      supportsAllDrives: true,
-    });
-    return { fileId, deleted: true };
+  async getChangesStartPageToken(): Promise<string> {
+    const res = await this.drive.changes.getStartPageToken({ supportsAllDrives: true });
+    const token = res.data.startPageToken;
+    if (!token) {
+      throw new Error("Google Drive did not return a start page token for changes.list.");
+    }
+    return token;
   }
 
-  async listPermissions(fileId: string): Promise<DrivePermission[]> {
-    const res = await this.drive.permissions.list({
-      fileId,
-      fields: "permissions(id, type, role, emailAddress, domain, displayName)",
+  async listChanges(pageToken: string, pageSize: number = 100): Promise<DriveChangesPage> {
+    const res = await this.drive.changes.list({
+      pageToken,
+      pageSize,
+      includeItemsFromAllDrives: true,
       supportsAllDrives: true,
+      fields:
+        "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,trashed))",
     });
-    return (res.data.permissions ?? []).map((p) => ({
-      id: p.id ?? "",
-      type: p.type ?? "",
-      role: p.role ?? "",
-      emailAddress: p.emailAddress ?? undefined,
-      domain: p.domain ?? undefined,
-      displayName: p.displayName ?? undefined,
-    }));
-  }
-
-  async shareFile(options: ShareFileOptions): Promise<DrivePermission> {
-    const res = await this.drive.permissions.create({
-      fileId: options.fileId,
-      sendNotificationEmail: options.sendNotificationEmail ?? false,
-      requestBody: {
-        type: options.type,
-        role: options.role,
-        emailAddress: options.emailAddress,
-        domain: options.domain,
-      },
-      fields: "id, type, role, emailAddress, domain, displayName",
-      supportsAllDrives: true,
-    });
-    const p = res.data;
     return {
-      id: p.id ?? "",
-      type: p.type ?? options.type,
-      role: p.role ?? options.role,
-      emailAddress: p.emailAddress ?? options.emailAddress,
-      domain: p.domain ?? options.domain,
-      displayName: p.displayName ?? undefined,
+      changes: (res.data.changes ?? [])
+        .filter((change): change is drive_v3.Schema$Change & { fileId: string } =>
+          typeof change.fileId === "string"
+        )
+        .map((change) => ({
+          fileId: change.fileId,
+          removed: Boolean(change.removed),
+          name: change.file?.name ?? undefined,
+          mimeType: change.file?.mimeType ?? undefined,
+          parents: change.file?.parents ?? undefined,
+          modifiedTime: change.file?.modifiedTime ?? undefined,
+        })),
+      newStartPageToken: res.data.newStartPageToken ?? undefined,
+      nextPageToken: res.data.nextPageToken ?? undefined,
     };
-  }
-
-  async revokePermission(
-    fileId: string,
-    permissionId: string
-  ): Promise<{ fileId: string; permissionId: string; revoked: true }> {
-    await this.drive.permissions.delete({
-      fileId,
-      permissionId,
-      supportsAllDrives: true,
-    });
-    return { fileId, permissionId, revoked: true };
   }
 }

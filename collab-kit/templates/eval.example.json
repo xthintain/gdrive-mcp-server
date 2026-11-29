@@ -1,0 +1,24 @@
+{
+  "protocol": 2,
+  "slug": "example-project",
+  "round": 2,
+  "version": 3,
+  "agent": "Nova",
+  "at": "2026-11-29T06:00:00Z",
+  "goal": "把构建 p95 降到 150ms 以内",
+  "testCommand": "npm test",
+  "result": "pass",
+  "metric": {
+    "name": "build_p95_ms",
+    "before": 210,
+    "after": 180,
+    "unit": "ms",
+    "direction": "minimize"
+  },
+  "changed": ["src/cache.ts"],
+  "summary": "给解析结果加缓存，p95 210→180ms，测试 27/27 通过",
+  "evidence": ["npm test: 27 pass / 0 fail", "bench/run.log"],
+  "continue": true,
+  "reason": "仍高于目标 150ms，缓存命中率还有提升空间",
+  "next": ["把 AST 缓存改为 LRU", "复核冷启动 bench 数字"]
+}
